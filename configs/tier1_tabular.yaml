@@ -1,0 +1,22 @@
+# Tier 1 Exact-DP Tabular Verification Configuration
+gamma: 0.95
+seeds: 20
+selection:
+  horizon_L: 20
+  batch_M: 3
+  w_M: 1.0
+  w_s: 1.0
+  w_r: 1.0
+  w_d: 1.0
+  beta: 1.25
+  error_mode: signed_abs
+  rollout_start: s_k
+  select_every_k: 1
+
+exp0_horizons: [1, 3, 5, 10, 20, 40, 60, 100]
+exp1_episodes: 30
+exp2_episodes: 90
+exp2_switch_every: 15
+exp3_episodes: 140
+exp4_horizons: [1, 3, 5, 10, 20, 40, 60, 100]
+exp4_noises: [0.0, 0.05, 0.15, 0.3, 0.5]

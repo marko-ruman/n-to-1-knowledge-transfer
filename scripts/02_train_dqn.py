@@ -1,0 +1,165 @@
+"""Train Double-DQN on Atari (unified 18-action ALE space) and export checkpoints + replay."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+import numpy as np
+import torch
+from tqdm import tqdm
+
+from n_to_1.agents.dqn import AtariReplayBuffer, DoubleDQNAgent
+from n_to_1.envs.atari_wrappers import make_atari_env
+from n_to_1.evaluation.logger import JSONLLogger, write_run_metadata
+
+
+def evaluate_agent(
+    env_id: str, agent: DoubleDQNAgent, n_episodes: int = 10, seed: int = 1000
+) -> tuple[float, float]:
+    env = make_atari_env(env_id, seed=seed, clip_rewards=True, episodic_life=False, full_action_space=True)
+    agent.online_net.eval()
+    raw_rets = []
+    clip_rets = []
+    for _ in range(n_episodes):
+        obs, _ = env.reset()
+        done = False
+        r_raw = 0.0
+        r_clip = 0.0
+        while not done:
+            a = agent.online_net.act(obs, epsilon=0.01)
+            obs, rew, term, trunc, info = env.step(a)
+            done = bool(term or trunc)
+            r_clip += float(rew)
+            r_raw += float(info.get("raw_reward", rew))
+        raw_rets.append(r_raw)
+        clip_rets.append(r_clip)
+    env.close()
+    return float(np.mean(raw_rets)), float(np.mean(clip_rets))
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Train Double DQN on Atari (full_action_space=True)")
+    parser.add_argument("--env-id", type=str, required=True, help="e.g., PongNoFrameskip-v4")
+    parser.add_argument("--out-dir", type=str, required=True)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--total-steps", type=int, default=2_000_000)
+    parser.add_argument("--learning-starts", type=int, default=20_000)
+    parser.add_argument("--buffer-capacity", type=int, default=250_000)
+    parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument("--gamma", type=float, default=0.99)
+    parser.add_argument("--lr", type=float, default=1e-4)
+    parser.add_argument("--target-update-freq", type=int, default=10_000)
+    parser.add_argument("--train-freq", type=int, default=4)
+    parser.add_argument("--eps-decay-steps", type=int, default=500_000)
+    parser.add_argument("--eval-every", type=int, default=50_000)
+    parser.add_argument("--eval-episodes", type=int, default=10)
+    parser.add_argument("--partial-step", type=int, default=300_000, help="Step at which to snapshot q_partial.pt")
+    parser.add_argument("--vanilla-dqn", action="store_true", help="Disable Double DQN")
+    parser.add_argument("--dueling", action="store_true")
+    parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
+    args = parser.parse_args()
+
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    write_run_metadata(out_dir, vars(args))
+    logger = JSONLLogger(out_dir / "metrics.jsonl")
+
+    torch.manual_seed(args.seed)
+    rng = np.random.default_rng(args.seed)
+
+    env = make_atari_env(
+        args.env_id, seed=args.seed, clip_rewards=True, episodic_life=True, full_action_space=True
+    )
+    num_actions = env.action_space.n
+    agent = DoubleDQNAgent(
+        num_actions=num_actions,
+        gamma=args.gamma,
+        lr=args.lr,
+        batch_size=args.batch_size,
+        target_update_freq=args.target_update_freq,
+        double_dqn=not args.vanilla_dqn,
+        dueling=args.dueling,
+        device=args.device,
+    )
+    buffer = AtariReplayBuffer(capacity=args.buffer_capacity)
+
+    partial_step = args.partial_step if args.partial_step <= args.total_steps else max(1, args.total_steps // 2)
+
+    obs, _ = env.reset()
+    ep_start = True
+    ep_raw_ret = 0.0
+    ep_clip_ret = 0.0
+    ep_count = 0
+    best_eval_raw = -float("inf")
+    eval_history: list[dict] = []
+
+    pbar = tqdm(range(1, args.total_steps + 1), desc=f"DQN {args.env_id}")
+    for step in pbar:
+        frac = min(1.0, step / max(args.eps_decay_steps, 1))
+        eps = 1.0 - frac * (1.0 - 0.01)
+        action = agent.online_net.act(obs, epsilon=eps, rng=rng)
+        next_obs, rew, term, trunc, info = env.step(action)
+        done = bool(term or trunc)
+        raw_r = float(info.get("raw_reward", rew))
+
+        buffer.push(obs, action, float(rew), next_obs, done, raw_reward=raw_r, ep_start=ep_start)
+        ep_raw_ret += raw_r
+        ep_clip_ret += float(rew)
+        obs = next_obs
+        ep_start = False
+
+        if done:
+            ep_count += 1
+            logger.log(
+                {
+                    "type": "episode",
+                    "episode": ep_count,
+                    "step": step,
+                    "ep_raw": ep_raw_ret,
+                    "ep_clip": ep_clip_ret,
+                    "eps": round(eps, 4),
+                }
+            )
+            obs, _ = env.reset()
+            ep_start = True
+            ep_raw_ret = 0.0
+            ep_clip_ret = 0.0
+
+        if step >= args.learning_starts and step % args.train_freq == 0 and len(buffer) >= args.batch_size:
+            agent.update_step(buffer, rng=rng)
+
+        if step == partial_step:
+            agent.save_checkpoint(out_dir / "q_partial.pt", extra={"step": step, "env_id": args.env_id})
+
+        if step % args.eval_every == 0 or step == args.total_steps:
+            raw_mean, clip_mean = evaluate_agent(
+                args.env_id, agent, n_episodes=args.eval_episodes, seed=args.seed + 9000
+            )
+            if raw_mean >= best_eval_raw:
+                best_eval_raw = raw_mean
+                agent.save_checkpoint(
+                    out_dir / "q_best.pt",
+                    extra={"step": step, "eval_raw_return": raw_mean, "eval_clip_return": clip_mean},
+                )
+            rec = {
+                "step": step,
+                "eval_raw_return": raw_mean,
+                "eval_clip_return": clip_mean,
+                "best_eval_raw": best_eval_raw,
+            }
+            eval_history.append(rec)
+            logger.log({"type": "eval", **rec})
+            pbar.set_postfix({"eval_raw": f"{raw_mean:.2f}", "best": f"{best_eval_raw:.2f}"})
+
+    agent.save_checkpoint(out_dir / "q_final.pt", extra={"step": args.total_steps, "env_id": args.env_id})
+    if not (out_dir / "q_partial.pt").exists():
+        agent.save_checkpoint(out_dir / "q_partial.pt", extra={"step": args.total_steps, "env_id": args.env_id})
+    buffer.save(out_dir / "replay.npz")
+    (out_dir / "eval_history.json").write_text(json.dumps(eval_history, indent=2), encoding="utf-8")
+    env.close()
+
+
+if __name__ == "__main__":
+    main()

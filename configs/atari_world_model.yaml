@@ -1,0 +1,20 @@
+# Tier 2 Atari SimPLe-Residual U-Net World Model Training Configuration
+base_channels: 32
+cond_dim: 128
+reward_mode: categorical_3  # or symlog_twohot for unclipped scores
+lr: 0.0003
+batch_size: 32
+total_steps: 60000
+motion_weight: 8.0
+static_clip: 0.005
+reward_loss_weight: 0.25
+done_loss_weight: 0.25
+done_pos_weight: 10.0
+use_bf16: true
+diagnostic_horizon: 30
+# Curriculum stages: [until_step, rollout_k, p_scheduled_sampling]
+curriculum:
+  - [15000, 1, 0.0]
+  - [30000, 4, 0.25]
+  - [45000, 8, 0.50]
+  - [60000, 16, 0.70]

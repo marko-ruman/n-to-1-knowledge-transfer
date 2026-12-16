@@ -1,0 +1,264 @@
+"""Multi-step scheduled-sampling trainer and rollout diagnostics for AtariWorldModel."""
+
+from __future__ import annotations
+
+from contextlib import nullcontext
+from pathlib import Path
+from typing import Sequence
+
+import imageio.v2 as imageio
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from n_to_1.agents.dqn import AtariReplayBuffer
+from n_to_1.types import Transition
+from n_to_1.world_models.unet_world_model import AtariWorldModel, symlog, twohot_encode
+
+
+class WorldModelTrainer:
+    """Trains AtariWorldModel with motion-weighted focal loss & multi-step scheduled sampling."""
+
+    def __init__(
+        self,
+        model: AtariWorldModel,
+        lr: float = 3e-4,
+        motion_weight: float = 8.0,
+        static_clip: float = 0.005,
+        reward_loss_weight: float = 0.25,
+        done_loss_weight: float = 0.25,
+        done_pos_weight: float = 10.0,
+        grad_clip: float = 5.0,
+        use_bf16: bool = True,
+        device: str | torch.device = "cpu",
+    ) -> None:
+        self.model = model.to(device)
+        self.device = torch.device(device)
+        self.motion_weight = motion_weight
+        self.static_clip = static_clip
+        self.reward_loss_weight = reward_loss_weight
+        self.done_loss_weight = done_loss_weight
+        self.done_pos_weight = done_pos_weight
+        self.grad_clip = grad_clip
+        self.use_bf16 = use_bf16 and (self.device.type == "cuda")
+        self.optimizer = torch.optim.AdamW(self.model.parameters(), lr=lr, weight_decay=1e-4)
+        self.steps = 0
+
+    def _reward_loss(self, logits: torch.Tensor, target_r: torch.Tensor) -> torch.Tensor:
+        if self.model.reward_mode == "categorical_3":
+            # Map {-1, 0, +1} -> {0, 1, 2}
+            cls = torch.clamp(torch.round(target_r), -1, 1).long() + 1
+            weights = torch.tensor([2.5, 0.5, 2.5], device=logits.device, dtype=torch.float32)
+            return F.cross_entropy(logits.float(), cls, weight=weights)
+        bins = self.model.symlog_bins.to(logits.device)
+        probs = twohot_encode(symlog(target_r.float()), bins)
+        log_p = F.log_softmax(logits.float(), dim=-1)
+        return -(probs * log_p).sum(dim=-1).mean()
+
+    def compute_sequence_loss(
+        self,
+        s0: torch.Tensor,
+        actions: torch.Tensor,
+        rewards: torch.Tensor,
+        target_frames: torch.Tensor,
+        dones: torch.Tensor,
+        p_scheduled_sampling: float = 0.0,
+        do_backward: bool = False,
+        use_amp: bool = False,
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        """Unroll K steps with scheduled sampling; optionally backward per step to keep VRAM < 1 GB."""
+        B, K = actions.shape
+        curr_s = s0.float() / 255.0 if s0.dtype == torch.uint8 else s0.float()
+        gt_frames_f = target_frames.float() / 255.0 if target_frames.dtype == torch.uint8 else target_frames.float()
+
+        total_frame_loss = 0.0
+        total_rew_loss = 0.0
+        total_done_loss = 0.0
+        total_loss_accum = torch.zeros((), device=self.device) if not do_backward else None
+
+        pos_w = torch.tensor([self.done_pos_weight], device=self.device, dtype=torch.float32)
+        amp_ctx = torch.amp.autocast("cuda", dtype=torch.bfloat16) if use_amp else nullcontext()
+
+        for t in range(K):
+            a_t = actions[:, t]
+            gt_f = gt_frames_f[:, t : t + 1]
+            gt_r = rewards[:, t]
+            gt_d = dones[:, t].float()
+
+            with amp_ctx:
+                pred_f, rew_logits, done_logit = self.model(curr_s, a_t)
+
+                # Motion-weighted pixel loss + SimPLe clipping on static pixels
+                last_gt_in = curr_s[:, -1:]
+                motion = ((gt_f - last_gt_in).abs() > 0.02).float()
+                raw_err = F.smooth_l1_loss(pred_f.float(), gt_f.float(), beta=0.02, reduction="none")
+                clipped_static = torch.clamp(raw_err - self.static_clip, min=0.0)
+                pixel_err = motion * raw_err + (1.0 - motion) * clipped_static
+                weights = 1.0 + self.motion_weight * motion
+                step_frame_loss = (pixel_err * weights).mean()
+
+                step_rew_loss = self._reward_loss(rew_logits, gt_r)
+                step_done_loss = F.binary_cross_entropy_with_logits(done_logit.float(), gt_d, pos_weight=pos_w)
+
+                step_loss = (
+                    step_frame_loss
+                    + self.reward_loss_weight * step_rew_loss
+                    + self.done_loss_weight * step_done_loss
+                ) / float(K)
+
+            if do_backward:
+                step_loss.backward()
+            else:
+                total_loss_accum = total_loss_accum + step_loss
+
+            total_frame_loss += float(step_frame_loss.detach().item())
+            total_rew_loss += float(step_rew_loss.detach().item())
+            total_done_loss += float(step_done_loss.detach().item())
+
+            if t + 1 < K:
+                pred_next_s = torch.cat([curr_s[:, 1:], pred_f.detach()], dim=1)
+                gt_next_s = torch.cat([curr_s[:, 1:], gt_f], dim=1)
+                if p_scheduled_sampling <= 0.0:
+                    curr_s = gt_next_s
+                elif p_scheduled_sampling >= 1.0:
+                    curr_s = pred_next_s
+                else:
+                    use_pred = (torch.rand(B, 1, 1, 1, device=self.device) < p_scheduled_sampling).float()
+                    curr_s = use_pred * pred_next_s + (1.0 - use_pred) * gt_next_s
+
+        mean_frame = total_frame_loss / float(K)
+        mean_rew = total_rew_loss / float(K)
+        mean_done = total_done_loss / float(K)
+        mean_total = mean_frame + self.reward_loss_weight * mean_rew + self.done_loss_weight * mean_done
+        metrics = {
+            "loss": mean_total,
+            "frame_loss": mean_frame,
+            "reward_loss": mean_rew,
+            "done_loss": mean_done,
+        }
+        out_loss = torch.tensor(mean_total, device=self.device) if do_backward else total_loss_accum
+        return out_loss, metrics
+
+    def train_step_from_buffer(
+        self,
+        buffer: AtariReplayBuffer,
+        batch_size: int = 32,
+        rollout_k: int = 1,
+        p_scheduled_sampling: float = 0.0,
+        rng: np.random.Generator | None = None,
+    ) -> dict[str, float]:
+        use_raw = self.model.reward_mode == "symlog_twohot"
+        s0, act, rew, tgt, done = buffer.sample_sequences(
+            batch_size=batch_size, seq_len=rollout_k, rng=rng, use_raw_rewards=use_raw
+        )
+        s0_t = torch.as_tensor(s0, device=self.device)
+        act_t = torch.as_tensor(act, dtype=torch.long, device=self.device)
+        rew_t = torch.as_tensor(rew, dtype=torch.float32, device=self.device)
+        tgt_t = torch.as_tensor(tgt, device=self.device)
+        done_t = torch.as_tensor(done, dtype=torch.float32, device=self.device)
+
+        self.model.train()
+        self.optimizer.zero_grad(set_to_none=True)
+        _, metrics = self.compute_sequence_loss(
+            s0_t,
+            act_t,
+            rew_t,
+            tgt_t,
+            done_t,
+            p_scheduled_sampling=p_scheduled_sampling,
+            do_backward=True,
+            use_amp=self.use_bf16,
+        )
+        if self.grad_clip > 0.0:
+            nn.utils.clip_grad_norm_(self.model.parameters(), self.grad_clip)
+        self.optimizer.step()
+        self.steps += 1
+        return metrics
+
+    def update_online(self, transitions: Sequence[Transition], grad_steps: int = 1) -> dict[str, float]:
+        """Incremental 1-step online update for H_0 from recent transitions."""
+        if not transitions:
+            return {"loss": 0.0}
+        s = torch.as_tensor(np.asarray([tr.state for tr in transitions]), device=self.device)
+        a = torch.tensor([int(tr.action) for tr in transitions], dtype=torch.long, device=self.device).unsqueeze(1)
+        r = torch.tensor([float(tr.reward) for tr in transitions], dtype=torch.float32, device=self.device).unsqueeze(1)
+        sn = torch.as_tensor(np.asarray([tr.next_state for tr in transitions]), device=self.device)
+        tgt = sn[:, -1:].contiguous()  # [B, 1, H, W]
+        d = torch.tensor([1.0 if tr.done else 0.0 for tr in transitions], dtype=torch.float32, device=self.device).unsqueeze(1)
+
+        self.model.train()
+        last_metrics = {"loss": 0.0}
+        for _ in range(grad_steps):
+            self.optimizer.zero_grad(set_to_none=True)
+            _, last_metrics = self.compute_sequence_loss(
+                s, a, r, tgt, d, p_scheduled_sampling=0.0, do_backward=True, use_amp=self.use_bf16
+            )
+            if self.grad_clip > 0.0:
+                nn.utils.clip_grad_norm_(self.model.parameters(), self.grad_clip)
+            self.optimizer.step()
+            self.steps += 1
+        self.model.eval()
+        return last_metrics
+
+    @torch.inference_mode()
+    def evaluate_rollout_diagnostics(
+        self,
+        s0: np.ndarray,
+        actions: np.ndarray,
+        rewards: np.ndarray,
+        target_frames: np.ndarray,
+    ) -> dict[str, list[float]]:
+        """Evaluate open-loop rollout MSE, PSNR, and reward MAE across any horizon K."""
+        self.model.eval()
+        B, K = actions.shape
+        curr_s = torch.as_tensor(s0, device=self.device).float() / 255.0
+        act_t = torch.as_tensor(actions, dtype=torch.long, device=self.device)
+        gt_f = torch.as_tensor(target_frames, device=self.device).float() / 255.0
+        gt_r = torch.as_tensor(rewards, dtype=torch.float32, device=self.device)
+
+        mse_per_step: list[float] = []
+        psnr_per_step: list[float] = []
+        rew_mae_per_step: list[float] = []
+
+        for t in range(K):
+            curr_s, pred_r, _ = self.model.step(curr_s, act_t[:, t])
+            pred_f = curr_s[:, -1]
+            mse = float(F.mse_loss(pred_f, gt_f[:, t]).item())
+            psnr = float(10.0 * np.log10(1.0 / max(mse, 1e-10)))
+            rmae = float(torch.abs(pred_r - gt_r[:, t]).mean().item())
+            mse_per_step.append(mse)
+            psnr_per_step.append(psnr)
+            rew_mae_per_step.append(rmae)
+
+        return {"mse": mse_per_step, "psnr": psnr_per_step, "reward_mae": rew_mae_per_step}
+
+    @torch.inference_mode()
+    def save_rollout_gif(
+        self,
+        s0: np.ndarray,
+        actions: np.ndarray,
+        target_frames: np.ndarray,
+        save_path: str | Path,
+        fps: int = 6,
+    ) -> None:
+        """Save side-by-side [Ground Truth | Predicted | 4x |Error|] rollout GIF."""
+        self.model.eval()
+        curr_s = torch.as_tensor(s0[:1], device=self.device).float() / 255.0
+        act_t = torch.as_tensor(actions[:1], dtype=torch.long, device=self.device)
+        gt_seq = target_frames[0]  # [K, H, W] uint8
+
+        frames_out = []
+        for t in range(actions.shape[1]):
+            curr_s, _, _ = self.model.step(curr_s, act_t[:, t])
+            pred_u8 = (curr_s[0, -1].clamp(0.0, 1.0).cpu().numpy() * 255.0).astype(np.uint8)
+            gt_u8 = gt_seq[t]
+            err_u8 = np.clip(np.abs(pred_u8.astype(np.int16) - gt_u8.astype(np.int16)) * 4, 0, 255).astype(np.uint8)
+            panel = np.concatenate([gt_u8, pred_u8, err_u8], axis=1)
+            # Upscale 2x nearest-neighbor for crisp viewing
+            panel = np.repeat(np.repeat(panel, 2, axis=0), 2, axis=1)
+            frames_out.append(panel)
+
+        p = Path(save_path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        imageio.mimsave(p, frames_out, duration=1000.0 / max(fps, 1), loop=0)

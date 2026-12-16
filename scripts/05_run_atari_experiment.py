@@ -1,0 +1,340 @@
+"""Unified Atari N-to-1 Transfer Experiment Runner (Exp 1A/1B, 2A/2B, 3) with streaming logs."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from collections import defaultdict
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn as nn
+
+from n_to_1.agents.dqn import AtariReplayBuffer, DoubleDQNAgent
+from n_to_1.envs.atari_wrappers import SwitchingAtariEnv, make_atari_env
+from n_to_1.evaluation.logger import JSONLLogger, write_run_metadata
+from n_to_1.selection.criteria import build_selector
+from n_to_1.types import CandidateSkill, SelectionConfig, Transition
+from n_to_1.world_models.trainer import WorldModelTrainer
+from n_to_1.world_models.unet_world_model import AtariWorldModel
+
+
+class BiasShiftedQ(nn.Module):
+    """Wraps a Q-network and adds constant hallucination bias +B (for Q_Overoptimistic)."""
+
+    def __init__(self, base: nn.Module, bias: float) -> None:
+        super().__init__()
+        self.base = base
+        self.bias = float(bias)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.base(x) + self.bias
+
+
+def _load_q(path: str, device: str) -> nn.Module:
+    return DoubleDQNAgent.load_q_network(path, device=device)
+
+
+def _load_wm(path: str, device: str, name: str) -> AtariWorldModel:
+    m = AtariWorldModel.load(path, device=device)
+    m.name = name
+    return m
+
+
+def run_atari_eval_episodes(
+    env,
+    candidates: list[CandidateSkill],
+    selector,
+    n_episodes: int,
+    oracle_fn,
+    rng: np.random.Generator,
+    ep_logger: JSONLLogger | None = None,
+    epsilon: float = 0.01,
+    q0_agent: DoubleDQNAgent | None = None,
+    q0_buffer: AtariReplayBuffer | None = None,
+    h0_trainer: WorldModelTrainer | None = None,
+    q0_index: int | None = None,
+) -> dict:
+    recent: list[Transition] = []
+    raw_returns = []
+    clip_returns = []
+    oracle_accs = []
+    q0_fracs = []
+    total_steps = 0
+
+    diag_fields = (
+        "q_val",
+        "delta_raw",
+        "delta_corrected",
+        "eps_s",
+        "eps_r",
+        "eps_d",
+        "eps_m",
+        "td_1step",
+        "score",
+    )
+
+    for ep in range(n_episodes):
+        obs, info = env.reset()
+        done = False
+        ep_raw = 0.0
+        ep_clip = 0.0
+        hits = 0
+        q0_hits = 0
+        ep_steps = 0
+        ep_start = True
+        oracle_idx = oracle_fn(ep, info)
+
+        sel_counts: dict[str, int] = {c.name: 0 for c in candidates}
+        diag_accum: dict[str, dict[str, list[float]]] = {
+            c.name: defaultdict(list) for c in candidates
+        }
+
+        while not done:
+            if len(recent) >= selector.config.batch_M:
+                res = selector.select(candidates, recent, oracle_index=oracle_idx)
+                chosen_idx = res.selected_index
+                for d in res.diagnostics:
+                    for field in diag_fields:
+                        diag_accum[d.name][field].append(float(getattr(d, field)))
+            else:
+                chosen_idx = int(rng.integers(len(candidates)))
+
+            sel_counts[candidates[chosen_idx].name] += 1
+            if chosen_idx == oracle_idx:
+                hits += 1
+            if q0_index is not None and chosen_idx == q0_index:
+                q0_hits += 1
+
+            q_net = candidates[chosen_idx].q_fn
+            if rng.random() < epsilon:
+                action = int(rng.integers(18))
+            else:
+                with torch.no_grad():
+                    dev = next(q_net.parameters()).device
+                    s_t = torch.as_tensor(obs, device=dev).unsqueeze(0)
+                    action = int(q_net(s_t).argmax(dim=1).item())
+
+            next_obs, rew, term, trunc, step_info = env.step(action)
+            done = bool(term or trunc)
+            raw_r = float(step_info.get("raw_reward", rew))
+
+            tr = Transition(state=obs, action=action, reward=float(rew), next_state=next_obs, done=done)
+            recent.append(tr)
+            if len(recent) > max(32, selector.config.batch_M * 4):
+                recent.pop(0)
+
+            selector.observe_reward(chosen_idx, float(rew), done)
+
+            if q0_agent is not None and q0_buffer is not None:
+                q0_buffer.push(obs, action, float(rew), next_obs, done, raw_reward=raw_r, ep_start=ep_start)
+                if len(q0_buffer) >= 1000 and total_steps % 4 == 0:
+                    q0_agent.update_step(q0_buffer, rng=rng)
+            if h0_trainer is not None and total_steps % 8 == 0 and len(recent) >= 4:
+                h0_trainer.update_online(recent[-4:], grad_steps=1)
+
+            ep_raw += raw_r
+            ep_clip += float(rew)
+            obs = next_obs
+            ep_start = False
+            ep_steps += 1
+            total_steps += 1
+
+        acc = hits / max(ep_steps, 1)
+        q0_f = q0_hits / max(ep_steps, 1)
+        raw_returns.append(ep_raw)
+        clip_returns.append(ep_clip)
+        oracle_accs.append(acc)
+        q0_fracs.append(q0_f)
+
+        cand_means: dict[str, dict[str, float]] = {}
+        for cname, buckets in diag_accum.items():
+            if buckets:
+                cand_means[cname] = {k: float(np.mean(v)) for k, v in buckets.items()}
+
+        if ep_logger is not None:
+            ep_logger.log(
+                {
+                    "episode": ep + 1,
+                    "raw_return": ep_raw,
+                    "clip_return": ep_clip,
+                    "oracle_acc": acc,
+                    "q0_frac": q0_f,
+                    "steps": ep_steps,
+                    "active_task_idx": int(info.get("active_task_idx", oracle_idx)),
+                    "selection_counts": sel_counts,
+                    "candidate_means": cand_means,
+                }
+            )
+
+    return {
+        "raw_returns": raw_returns,
+        "clip_returns": clip_returns,
+        "oracle_accs": oracle_accs,
+        "q0_fracs": q0_fracs,
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Run Atari N-to-1 Transfer Experiments")
+    parser.add_argument("--experiment", type=str, required=True, choices=["exp1a", "exp1b", "exp2a", "exp2b", "exp3"])
+    parser.add_argument("--selector", type=str, default="value_aware_lcb")
+    parser.add_argument("--horizon-L", type=int, default=20, help="Arbitrary rollout horizon L >= 1")
+    parser.add_argument("--batch-M", type=int, default=3)
+    parser.add_argument("--w-M", type=float, default=1.0)
+    parser.add_argument("--w-s", type=float, default=5.0)
+    parser.add_argument("--w-r", type=float, default=1.0)
+    parser.add_argument("--w-d", type=float, default=1.0)
+    parser.add_argument("--beta", type=float, default=1.25)
+    parser.add_argument("--select-every-k", type=int, default=1)
+    parser.add_argument("--decoupled", action="store_true")
+    parser.add_argument("--no-scale-model-penalty", action="store_true")
+    parser.add_argument("--online-h0", action="store_true", help="Learn H_0 online in Exp 3 instead of using pre-trained H_0")
+    parser.add_argument("--episodes", type=int, default=30)
+    parser.add_argument("--switch-every", type=int, default=30)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--out-path", type=str, required=True)
+    parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
+
+    # Asset paths
+    parser.add_argument("--target-env", type=str, default="PongNoFrameskip-v4")
+    parser.add_argument("--q-opt", type=str, default="")
+    parser.add_argument("--q-partial", type=str, default="")
+    parser.add_argument("--q-other", type=str, default="")
+    parser.add_argument("--q-bad-cons", type=str, default="")
+    parser.add_argument("--h-target", type=str, default="")
+    parser.add_argument("--h-other", type=str, default="")
+    # Exp 2 multi-task lists
+    parser.add_argument(
+        "--switch-envs",
+        nargs="+",
+        default=["PongNoFrameskip-v4", "SpaceInvadersNoFrameskip-v4", "StarGunnerNoFrameskip-v4"],
+    )
+    parser.add_argument("--switch-qs", nargs="+", default=[])
+    parser.add_argument("--switch-hs", nargs="+", default=[])
+    args = parser.parse_args()
+
+    out_p = Path(args.out_path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    write_run_metadata(out_p.parent, vars(args), filename=f"{out_p.stem}_meta.json")
+    ep_logger = JSONLLogger(out_p.parent / f"{out_p.stem}_episodes.jsonl")
+
+    torch.manual_seed(args.seed)
+    rng = np.random.default_rng(args.seed)
+    cfg = SelectionConfig(
+        horizon_L=args.horizon_L,
+        batch_M=args.batch_M,
+        w_M=args.w_M,
+        w_s=args.w_s,
+        w_r=args.w_r,
+        w_d=args.w_d,
+        beta=args.beta,
+        coupled=not args.decoupled,
+        scale_model_penalty=not args.no_scale_model_penalty,
+        select_every_k=args.select_every_k,
+    )
+    sel = build_selector(args.selector, cfg, seed=args.seed)
+
+    q0_agent = None
+    q0_buffer = None
+    h0_trainer = None
+    q0_index = None
+
+    if args.experiment in ("exp1a", "exp1b"):
+        env = make_atari_env(args.target_env, seed=args.seed, clip_rewards=True, full_action_space=True)
+        h_tgt = _load_wm(args.h_target, args.device, "H_target")
+        h_oth = _load_wm(args.h_other, args.device, "H_other")
+        q_opt = _load_q(args.q_opt, args.device)
+        q_part = _load_q(args.q_partial, args.device)
+        from n_to_1.agents.dqn import NatureQNetwork
+
+        q_rand = NatureQNetwork(4, 18).to(args.device).eval()
+        q_oth = _load_q(args.q_other, args.device)
+
+        candidates = [
+            CandidateSkill("Q_Optimal", q_opt, h_tgt),
+            CandidateSkill("Q_Partial", q_part, h_tgt),
+            CandidateSkill("Q_Random", q_rand, h_tgt),
+            CandidateSkill("Q_Other", q_oth, h_oth),
+        ]
+        if args.experiment == "exp1b":
+            q_bad = _load_q(args.q_bad_cons, args.device)
+            q_over = BiasShiftedQ(q_part, bias=50.0).to(args.device).eval()
+            candidates.append(CandidateSkill("Q_Bad_Consistent", q_bad, h_tgt))
+            candidates.append(CandidateSkill("Q_Overoptimistic", q_over, h_tgt))
+
+        res = run_atari_eval_episodes(
+            env, candidates, sel, args.episodes, lambda ep, info: 0, rng, ep_logger=ep_logger
+        )
+        env.close()
+
+    elif args.experiment in ("exp2a", "exp2b"):
+        action_maps = None
+        env_ids = args.switch_envs
+        if args.experiment == "exp2b":
+            env_ids = [args.target_env, args.target_env]
+            perm = [(i + 1) % 18 for i in range(18)]
+            action_maps = [list(range(18)), perm]
+
+        env = SwitchingAtariEnv(
+            env_ids, switch_every_episodes=args.switch_every, seed=args.seed, action_maps=action_maps
+        )
+        candidates = [
+            CandidateSkill(f"Q_Task{i}", _load_q(qp, args.device), _load_wm(hp, args.device, f"H{i}"))
+            for i, (qp, hp) in enumerate(zip(args.switch_qs, args.switch_hs))
+        ]
+        res = run_atari_eval_episodes(
+            env,
+            candidates,
+            sel,
+            args.episodes,
+            lambda ep, info: int(info["active_task_idx"]),
+            rng,
+            ep_logger=ep_logger,
+        )
+        env.close()
+
+    else:  # exp3
+        env = make_atari_env(args.target_env, seed=args.seed, clip_rewards=True, full_action_space=True)
+        h_tgt = _load_wm(args.h_target, args.device, "H_source")
+        q_part = _load_q(args.q_partial, args.device)
+        q0_agent = DoubleDQNAgent(num_actions=18, device=args.device)
+        q0_buffer = AtariReplayBuffer(capacity=100_000)
+
+        if args.online_h0:
+            h0 = AtariWorldModel(num_actions=18, name="H0_online").to(args.device)
+            h0_trainer = WorldModelTrainer(h0, device=args.device)
+        else:
+            h0 = h_tgt
+
+        candidates = [
+            CandidateSkill("Q_Partial", q_part, h_tgt),
+            CandidateSkill("Q_Scratch", q0_agent.online_net, h0),
+        ]
+        q0_index = 1
+        res = run_atari_eval_episodes(
+            env,
+            candidates,
+            sel,
+            args.episodes,
+            lambda ep, info: 1,
+            rng,
+            ep_logger=ep_logger,
+            epsilon=0.05,
+            q0_agent=q0_agent,
+            q0_buffer=q0_buffer,
+            h0_trainer=h0_trainer,
+            q0_index=q0_index,
+        )
+        env.close()
+
+    out_p.write_text(json.dumps({"args": vars(args), "results": res}, indent=2), encoding="utf-8")
+    print(
+        f"Saved {args.experiment} ({args.selector}, L={args.horizon_L}) -> {out_p} | "
+        f"mean_raw={np.mean(res['raw_returns']):.2f}, acc={np.mean(res['oracle_accs']):.3f}"
+    )
+
+
+if __name__ == "__main__":
+    main()

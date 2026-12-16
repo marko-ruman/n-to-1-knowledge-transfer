@@ -1,0 +1,19 @@
+# Tier 2 Atari Double-DQN Training Configuration
+full_action_space: true
+total_steps: 2000000
+learning_starts: 20000
+buffer_capacity: 250000
+batch_size: 32
+gamma: 0.99
+lr: 0.0001
+target_update_freq: 10000
+train_freq: 4
+eps_start: 1.0
+eps_end: 0.01
+eps_decay_steps: 500000
+double_dqn: true
+dueling: false
+eval_every: 50000
+eval_episodes: 10
+checkpoint_every: 100000
+save_replay_steps: 250000

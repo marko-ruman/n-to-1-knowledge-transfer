@@ -1,0 +1,24 @@
+# Tier 2 Atari N-to-1 Transfer Experiments Configuration
+full_action_space: true
+seeds: 5
+selection:
+  horizon_L: 20   # Arbitrary positive integer (sweepable via CLI --horizon-L)
+  batch_M: 3
+  gamma: 0.99
+  w_M: 1.0
+  w_s: 5.0
+  w_r: 1.0
+  w_d: 1.0
+  beta: 1.25
+  coupled: true
+  error_mode: signed_abs
+  rollout_start: s_k
+  select_every_k: 4
+  use_bf16: false
+
+games:
+  pong: "PongNoFrameskip-v4"
+  bowling: "BowlingNoFrameskip-v4"
+  space_invaders: "SpaceInvadersNoFrameskip-v4"
+  star_gunner: "StarGunnerNoFrameskip-v4"
+  breakout: "BreakoutNoFrameskip-v4"

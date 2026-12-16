@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# GATE 3 (UTIA): Train remaining Atari sources (SpaceInvaders, StarGunner, Breakout)
+# and their World Models, then generate reports/gate3/.
+source .venv/bin/activate
+mkdir -p runs/atari_sources runs/atari_wms logs reports/gate3
+
+# 1) Train SpaceInvaders (GPU 0) and StarGunner (GPU 1)
+CUDA_VISIBLE_DEVICES=0 python scripts/02_train_dqn.py \
+  --env-id SpaceInvadersNoFrameskip-v4 --out-dir runs/atari_sources/space_invaders \
+  --total-steps 3000000 --partial-step 400000 \
+  > logs/g3_dqn_si.log 2>&1 &
+
+CUDA_VISIBLE_DEVICES=1 python scripts/02_train_dqn.py \
+  --env-id StarGunnerNoFrameskip-v4 --out-dir runs/atari_sources/star_gunner \
+  --total-steps 3000000 --partial-step 400000 \
+  > logs/g3_dqn_sg.log 2>&1 &
+wait
+
+# 2) Train Breakout (GPU 0) for Exp 3 second-game bootstrapping
+CUDA_VISIBLE_DEVICES=0 python scripts/02_train_dqn.py \
+  --env-id BreakoutNoFrameskip-v4 --out-dir runs/atari_sources/breakout \
+  --total-steps 3000000 --partial-step 400000 \
+  > logs/g3_dqn_breakout.log 2>&1
+
+# 3) Train World Models in parallel (2 per GPU)
+CUDA_VISIBLE_DEVICES=0 python scripts/03_train_world_model.py \
+  --replay runs/atari_sources/space_invaders/replay.npz --out-dir runs/atari_wms/space_invaders \
+  --name H_si --diagnostic-horizon 40 > logs/g3_wm_si.log 2>&1 &
+
+CUDA_VISIBLE_DEVICES=1 python scripts/03_train_world_model.py \
+  --replay runs/atari_sources/star_gunner/replay.npz --out-dir runs/atari_wms/star_gunner \
+  --name H_sg --diagnostic-horizon 40 > logs/g3_wm_sg.log 2>&1 &
+
+CUDA_VISIBLE_DEVICES=0 python scripts/03_train_world_model.py \
+  --replay runs/atari_sources/breakout/replay.npz --out-dir runs/atari_wms/breakout \
+  --name H_breakout --diagnostic-horizon 40 > logs/g3_wm_breakout.log 2>&1 &
+wait
+
+python scripts/06_analyze_runs.py --runs-dir runs --out-dir reports/gate3
+echo "Gate 3 finished. Inspect reports/gate3/report.md before Gate 4."
