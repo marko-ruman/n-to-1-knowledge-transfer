@@ -10,15 +10,18 @@ mkdir -p runs/atari_sources runs/atari_wms logs reports/gate1
 read -ra GPU_LIST <<< "${GPUS:-0}"
 gpu_for() { echo "${GPU_LIST[$(( $1 % ${#GPU_LIST[@]} ))]}"; }
 
-# 1) Train Pong and Bowling Double-DQNs in parallel (2 jobs fit easily in 48GB L40S)
+# 1) Train Pong and Bowling Dueling Double-DQNs in parallel
 CUDA_VISIBLE_DEVICES=$(gpu_for 0) python scripts/02_train_dqn.py \
   --env-id PongNoFrameskip-v4 --out-dir runs/atari_sources/pong \
-  --total-steps 1500000 --partial-step 200000 --eps-decay-steps 400000 \
+  --dueling --target-update-freq 1000 --adam-eps 1e-8 \
+  --total-steps 1500000 --buffer-capacity 150000 --eps-decay-steps 250000 \
+  --eval-every 25000 --partial-target-raw 0.0 --stop-eval-raw 19.5 \
   > logs/g1_dqn_pong.log 2>&1 &
 
 CUDA_VISIBLE_DEVICES=$(gpu_for 1) python scripts/02_train_dqn.py \
   --env-id BowlingNoFrameskip-v4 --out-dir runs/atari_sources/bowling \
-  --total-steps 2000000 --partial-step 300000 --eps-decay-steps 500000 \
+  --dueling --target-update-freq 1000 --adam-eps 1e-8 \
+  --total-steps 2000000 --partial-step 300000 --eps-decay-steps 400000 \
   > logs/g1_dqn_bowling.log 2>&1 &
 wait
 

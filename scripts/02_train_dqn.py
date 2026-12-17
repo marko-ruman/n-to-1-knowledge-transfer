@@ -50,12 +50,25 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--gamma", type=float, default=0.99)
     parser.add_argument("--lr", type=float, default=1e-4)
-    parser.add_argument("--target-update-freq", type=int, default=10_000)
+    parser.add_argument("--adam-eps", type=float, default=1e-8)
+    parser.add_argument("--target-update-freq", type=int, default=1_000)
     parser.add_argument("--train-freq", type=int, default=4)
     parser.add_argument("--eps-decay-steps", type=int, default=500_000)
     parser.add_argument("--eval-every", type=int, default=50_000)
     parser.add_argument("--eval-episodes", type=int, default=10)
-    parser.add_argument("--partial-step", type=int, default=300_000, help="Step at which to snapshot q_partial.pt")
+    parser.add_argument("--partial-step", type=int, default=300_000, help="Fallback step to snapshot q_partial.pt")
+    parser.add_argument(
+        "--partial-target-raw",
+        type=float,
+        default=None,
+        help="Snapshot q_partial.pt first time eval_raw >= this threshold",
+    )
+    parser.add_argument(
+        "--stop-eval-raw",
+        type=float,
+        default=None,
+        help="Early-stop after 2 consecutive evals >= threshold (once step >= 500k)",
+    )
     parser.add_argument("--vanilla-dqn", action="store_true", help="Disable Double DQN")
     parser.add_argument("--dueling", action="store_true")
     parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
@@ -81,11 +94,14 @@ def main() -> None:
         target_update_freq=args.target_update_freq,
         double_dqn=not args.vanilla_dqn,
         dueling=args.dueling,
+        adam_eps=args.adam_eps,
         device=args.device,
     )
     buffer = AtariReplayBuffer(capacity=args.buffer_capacity)
 
     partial_step = args.partial_step if args.partial_step <= args.total_steps else max(1, args.total_steps // 2)
+    partial_saved = False
+    consec_stop_hits = 0
 
     obs, _ = env.reset()
     ep_start = True
@@ -130,8 +146,9 @@ def main() -> None:
         if step >= args.learning_starts and step % args.train_freq == 0 and len(buffer) >= args.batch_size:
             agent.update_step(buffer, rng=rng)
 
-        if step == partial_step:
+        if args.partial_target_raw is None and step == partial_step and not partial_saved:
             agent.save_checkpoint(out_dir / "q_partial.pt", extra={"step": step, "env_id": args.env_id})
+            partial_saved = True
 
         if step % args.eval_every == 0 or step == args.total_steps:
             raw_mean, clip_mean = evaluate_agent(
@@ -143,6 +160,13 @@ def main() -> None:
                     out_dir / "q_best.pt",
                     extra={"step": step, "eval_raw_return": raw_mean, "eval_clip_return": clip_mean},
                 )
+            if args.partial_target_raw is not None and not partial_saved and raw_mean >= args.partial_target_raw:
+                agent.save_checkpoint(
+                    out_dir / "q_partial.pt",
+                    extra={"step": step, "eval_raw_return": raw_mean, "env_id": args.env_id},
+                )
+                partial_saved = True
+
             rec = {
                 "step": step,
                 "eval_raw_return": raw_mean,
@@ -153,9 +177,18 @@ def main() -> None:
             logger.log({"type": "eval", **rec})
             pbar.set_postfix({"eval_raw": f"{raw_mean:.2f}", "best": f"{best_eval_raw:.2f}"})
 
-    agent.save_checkpoint(out_dir / "q_final.pt", extra={"step": args.total_steps, "env_id": args.env_id})
-    if not (out_dir / "q_partial.pt").exists():
-        agent.save_checkpoint(out_dir / "q_partial.pt", extra={"step": args.total_steps, "env_id": args.env_id})
+            if args.stop_eval_raw is not None and step >= min(500_000, args.total_steps // 2):
+                if raw_mean >= args.stop_eval_raw:
+                    consec_stop_hits += 1
+                    if consec_stop_hits >= 2:
+                        print(f"\nEarly stopping {args.env_id} at step {step}: eval_raw={raw_mean:.2f} >= {args.stop_eval_raw}")
+                        break
+                else:
+                    consec_stop_hits = 0
+
+    agent.save_checkpoint(out_dir / "q_final.pt", extra={"step": step, "env_id": args.env_id})
+    if not partial_saved and not (out_dir / "q_partial.pt").exists():
+        agent.save_checkpoint(out_dir / "q_partial.pt", extra={"step": step, "env_id": args.env_id})
     buffer.save(out_dir / "replay.npz")
     (out_dir / "eval_history.json").write_text(json.dumps(eval_history, indent=2), encoding="utf-8")
     env.close()

@@ -126,7 +126,7 @@ class AtariReplayBuffer:
         hit_start = False
         for k in range(self.stack_size - 1, -1, -1):
             stack[k] = self.frames[cur]
-            if hit_start or self.ep_starts[cur] or cur == 0:
+            if hit_start or self.ep_starts[cur] or (cur == 0 and self.size < self.capacity):
                 hit_start = True
                 # Fill remaining earlier slots with the same earliest frame
                 for m in range(k - 1, -1, -1):
@@ -305,9 +305,10 @@ class DoubleDQNAgent:
         gamma: float = 0.99,
         lr: float = 1e-4,
         batch_size: int = 32,
-        target_update_freq: int = 10_000,
+        target_update_freq: int = 1_000,
         double_dqn: bool = True,
         dueling: bool = False,
+        adam_eps: float = 1e-8,
         grad_clip: float = 10.0,
         device: str | torch.device = "cpu",
     ) -> None:
@@ -324,7 +325,7 @@ class DoubleDQNAgent:
         self.target_net.load_state_dict(self.online_net.state_dict())
         self.target_net.eval()
 
-        self.optimizer = torch.optim.Adam(self.online_net.parameters(), lr=lr, eps=1.5e-4)
+        self.optimizer = torch.optim.Adam(self.online_net.parameters(), lr=lr, eps=adam_eps)
         self.updates = 0
 
     def update_step(self, buffer: AtariReplayBuffer, rng: np.random.Generator | None = None) -> float:

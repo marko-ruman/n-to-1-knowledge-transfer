@@ -6,13 +6,14 @@ buffer_capacity: 250000
 batch_size: 32
 gamma: 0.99
 lr: 0.0001
-target_update_freq: 10000
+adam_eps: 0.00000001
+target_update_freq: 1000
 train_freq: 4
 eps_start: 1.0
 eps_end: 0.01
-eps_decay_steps: 500000
+eps_decay_steps: 250000
 double_dqn: true
-dueling: false
+dueling: true
 eval_every: 50000
 eval_episodes: 10
 checkpoint_every: 100000

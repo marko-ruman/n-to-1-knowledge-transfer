@@ -92,6 +92,17 @@ class EpisodicLifeEnv(gym.Wrapper):
         return obs, info
 
 
+class FireResetEnv(gym.Wrapper):
+    """Take action 1 (FIRE) on reset for games that require it to launch (e.g., Breakout)."""
+
+    def reset(self, **kwargs: Any) -> tuple[Any, dict[str, Any]]:
+        obs, info = self.env.reset(**kwargs)
+        obs, _, term, trunc, info = self.env.step(1)
+        if term or trunc:
+            obs, info = self.env.reset(**kwargs)
+        return obs, info
+
+
 class WarpFrame(gym.ObservationWrapper):
     """Warp frames to 84x84 grayscale uint8."""
 
@@ -175,6 +186,7 @@ def make_atari_env(
     frame_skip: int = 4,
     repeat_action_probability: float = 0.0,
     full_action_space: bool = True,
+    fire_reset: bool | None = None,
 ) -> gym.Env:
     """Create standardized Atari env on the unified 18-action ALE space."""
     register_ale()
@@ -192,6 +204,9 @@ def make_atari_env(
     env = MaxAndSkipEnv(env, skip=frame_skip)
     if episodic_life:
         env = EpisodicLifeEnv(env)
+    use_fire = ("Breakout" in env_id) if fire_reset is None else fire_reset
+    if use_fire:
+        env = FireResetEnv(env)
     env = WarpFrame(env, width=84, height=84)
     env = ClipRewardWithRawInfo(env, clip=clip_rewards)
     env = FrameStack(env, k=4)
