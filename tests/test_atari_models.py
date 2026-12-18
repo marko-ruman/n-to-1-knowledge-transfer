@@ -111,6 +111,26 @@ def test_fqe_and_double_dqn_smoke() -> None:
     stats = fqe.train_on_buffer(buf, policy_fn=lambda s: torch.zeros(s.shape[0], dtype=torch.long), num_steps=3, batch_size=4)
     assert np.isfinite(stats["mean_loss"])
 
+    # Verify FQE does not inflate Q on negative-reward constant-action transitions
+    neg_buf = AtariReplayBuffer(capacity=40)
+    ext_buf = AtariReplayBuffer(capacity=40)
+    obs_neg = rng.integers(0, 255, (4, 84, 84), dtype=np.uint8)
+    for i in range(25):
+        nxt = rng.integers(0, 255, (4, 84, 84), dtype=np.uint8)
+        neg_buf.push(obs_neg, 0, -1.0, nxt, done=(i == 24), ep_start=(i == 0))
+        ext_buf.push(obs_neg, i % 18, 0.0, nxt, done=(i == 24), ep_start=(i == 0))
+        obs_neg = nxt
+    fqe_neg = FittedQEvaluator(num_actions=18, lr=5e-4, target_sync_freq=10, device="cpu")
+    neg_stats = fqe_neg.train_on_buffer(
+        neg_buf,
+        policy_fn=lambda s: torch.zeros(s.shape[0], dtype=torch.long),
+        num_steps=50,
+        batch_size=8,
+        seed=0,
+        extra_margin_buffer=ext_buf,
+    )
+    assert neg_stats["mean_q_pi"] < 0.0
+
 
 def test_n_step_sampling_and_trimmed_save(tmp_path) -> None:
     # Capacity 8, push 10 transitions to exercise ring wrap-around + terminal truncation

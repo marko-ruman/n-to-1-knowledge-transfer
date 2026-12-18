@@ -41,6 +41,7 @@ wait
 
 # 3) Train Pong FQE Q_Bad_Consistent distractor
 CUDA_VISIBLE_DEVICES=$(gpu_for 0) python scripts/04_train_bad_consistent.py \
+  --env-id PongNoFrameskip-v4 \
   --replay runs/atari_sources/pong/replay.npz \
   --out-path runs/atari_sources/pong/q_bad_consistent.pt \
   > logs/g1_fqe_pong.log 2>&1
