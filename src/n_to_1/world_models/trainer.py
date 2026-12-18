@@ -29,7 +29,8 @@ class WorldModelTrainer:
         reward_loss_weight: float = 0.25,
         done_loss_weight: float = 0.25,
         done_pos_weight: float = 10.0,
-        grad_clip: float = 5.0,
+        grad_clip: float = 1.0,
+        total_steps: int | None = None,
         use_bf16: bool = True,
         device: str | torch.device = "cpu",
     ) -> None:
@@ -42,7 +43,17 @@ class WorldModelTrainer:
         self.done_pos_weight = done_pos_weight
         self.grad_clip = grad_clip
         self.use_bf16 = use_bf16 and (self.device.type == "cuda")
-        self.optimizer = torch.optim.AdamW(self.model.parameters(), lr=lr, weight_decay=1e-4)
+        # eps=1e-5 prevents AdamW from amplifying rare reward spikes when frame_loss is tiny
+        self.optimizer = torch.optim.AdamW(self.model.parameters(), lr=lr, weight_decay=1e-4, eps=1e-5)
+        self.scheduler = None
+        if total_steps is not None and total_steps > 0:
+            warmup = min(1000, max(1, total_steps // 20))
+            def _lr_lambda(step_idx: int) -> float:
+                if step_idx < warmup:
+                    return float(step_idx + 1) / float(warmup)
+                prog = float(step_idx - warmup) / float(max(1, total_steps - warmup))
+                return 0.05 + 0.95 * 0.5 * (1.0 + float(np.cos(np.pi * min(1.0, prog))))
+            self.scheduler = torch.optim.lr_scheduler.LambdaLR(self.optimizer, _lr_lambda)
         self.steps = 0
 
     def _reward_loss(self, logits: torch.Tensor, target_r: torch.Tensor) -> torch.Tensor:
@@ -87,7 +98,7 @@ class WorldModelTrainer:
             gt_d = dones[:, t].float()
 
             with amp_ctx:
-                pred_f, rew_logits, done_logit = self.model(curr_s, a_t)
+                pred_f, rew_logits, done_logit = self.model(curr_s, a_t, clamp_output=False)
 
                 # Motion-weighted pixel loss + SimPLe clipping on static pixels
                 last_gt_in = curr_s[:, -1:]
@@ -117,7 +128,7 @@ class WorldModelTrainer:
             total_done_loss += float(step_done_loss.detach().item())
 
             if t + 1 < K:
-                pred_next_s = torch.cat([curr_s[:, 1:], pred_f.detach()], dim=1)
+                pred_next_s = torch.cat([curr_s[:, 1:], pred_f.detach().clamp(0.0, 1.0)], dim=1)
                 gt_next_s = torch.cat([curr_s[:, 1:], gt_f], dim=1)
                 if p_scheduled_sampling <= 0.0:
                     curr_s = gt_next_s
@@ -173,6 +184,8 @@ class WorldModelTrainer:
         if self.grad_clip > 0.0:
             nn.utils.clip_grad_norm_(self.model.parameters(), self.grad_clip)
         self.optimizer.step()
+        if self.scheduler is not None:
+            self.scheduler.step()
         self.steps += 1
         return metrics
 

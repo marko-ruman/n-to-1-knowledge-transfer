@@ -76,6 +76,11 @@ def main() -> None:
     val_buf.dones[:val_len] = full_buf.dones[split_idx : len(full_buf)]
     val_buf.ep_starts[:val_len] = full_buf.ep_starts[split_idx : len(full_buf)]
     val_buf.ep_starts[0] = True
+    val_buf.terminal_next_frames = {
+        idx - split_idx: frm
+        for idx, frm in full_buf.terminal_next_frames.items()
+        if split_idx <= idx < len(full_buf)
+    }
     val_buf.size = val_len
 
     train_n = max(60, int(split_idx * args.data_fraction))
@@ -86,6 +91,9 @@ def main() -> None:
     train_buf.raw_rewards[:train_n] = full_buf.raw_rewards[:train_n]
     train_buf.dones[:train_n] = full_buf.dones[:train_n]
     train_buf.ep_starts[:train_n] = full_buf.ep_starts[:train_n]
+    train_buf.terminal_next_frames = {
+        idx: frm for idx, frm in full_buf.terminal_next_frames.items() if idx < train_n
+    }
     train_buf.size = train_n
 
     model = AtariWorldModel(
@@ -94,7 +102,9 @@ def main() -> None:
         reward_mode=args.reward_mode,
         name=args.name,
     )
-    trainer = WorldModelTrainer(model=model, lr=args.lr, device=args.device)
+    trainer = WorldModelTrainer(
+        model=model, lr=args.lr, total_steps=args.total_steps, device=args.device
+    )
 
     use_raw = args.reward_mode == "symlog_twohot"
     k_diag = min(args.diagnostic_horizon, max(1, len(val_buf) - 5))

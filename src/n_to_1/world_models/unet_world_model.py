@@ -111,6 +111,9 @@ class AtariWorldModel(nn.Module):
         self.dec1 = FiLMResBlock(c1, cond_dim)
 
         self.frame_head = nn.Conv2d(c1, 1, kernel_size=3, padding=1)
+        # Start near identity (delta_f = 0) to avoid early saturation/spikes
+        nn.init.zeros_(self.frame_head.weight)
+        nn.init.zeros_(self.frame_head.bias)
 
         head_in = c4 * 2 + cond_dim
         if reward_mode == "categorical_3":
@@ -142,7 +145,7 @@ class AtariWorldModel(nn.Module):
         return state.float()
 
     def forward(
-        self, state: torch.Tensor, action: torch.Tensor
+        self, state: torch.Tensor, action: torch.Tensor, clamp_output: bool = True
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Return (pred_next_frame [B,1,84,84], reward_logits [B,K], done_logit [B])."""
         s = self._normalize_state(state)
@@ -171,8 +174,10 @@ class AtariWorldModel(nn.Module):
         u1 = F.interpolate(u2, size=h1.shape[2:], mode="nearest")
         u1 = self.dec1(self.dec1_proj(torch.cat([u1, h1], dim=1)), cond)
 
-        delta_f = torch.tanh(self.frame_head(u1))
-        next_frame = torch.clamp(s[:, -1:] + delta_f, 0.0, 1.0)
+        delta_f = self.frame_head(u1)
+        next_frame = s[:, -1:] + delta_f
+        if clamp_output:
+            next_frame = torch.clamp(next_frame, 0.0, 1.0)
         return next_frame, reward_logits, done_logit
 
     def expected_reward_from_logits(self, reward_logits: torch.Tensor) -> torch.Tensor:
