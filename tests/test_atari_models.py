@@ -102,13 +102,39 @@ def test_fqe_and_double_dqn_smoke() -> None:
         buf.push(obs, i % 18, 0.0, nxt, done=(i == 19), ep_start=(i == 0))
         obs = nxt
 
-    agent = DoubleDQNAgent(num_actions=18, batch_size=4, device="cpu")
+    agent = DoubleDQNAgent(num_actions=18, batch_size=4, n_step=3, loss_type="mse", device="cpu")
     loss = agent.update_step(buf, rng=rng)
     assert np.isfinite(loss)
+    assert np.isfinite(agent.last_mean_q)
 
     fqe = FittedQEvaluator(num_actions=18, device="cpu")
     stats = fqe.train_on_buffer(buf, policy_fn=lambda s: torch.zeros(s.shape[0], dtype=torch.long), num_steps=3, batch_size=4)
     assert np.isfinite(stats["mean_loss"])
+
+
+def test_n_step_sampling_and_trimmed_save(tmp_path) -> None:
+    # Capacity 8, push 10 transitions to exercise ring wrap-around + terminal truncation
+    buf = AtariReplayBuffer(capacity=8)
+    for t in range(10):
+        obs = np.full((4, 84, 84), t, dtype=np.uint8)
+        nxt = np.full((4, 84, 84), t + 1, dtype=np.uint8)
+        done = (t == 5)
+        buf.push(obs, t % 18, float(t + 1), nxt, done=done, ep_start=(t in (0, 6)))
+
+    rng = np.random.default_rng(0)
+    s, a, r_n, sn, d_n, g_n = buf.sample_n_step(batch_size=16, n_step=3, gamma=0.5, rng=rng)
+    assert s.shape == (16, 4, 84, 84)
+    assert sn.shape == (16, 4, 84, 84)
+    # Check each returned gamma_n is in {0.5, 0.25, 0.125}
+    assert set(np.round(g_n, 4)).issubset({0.5, 0.25, 0.125})
+
+    # Verify save(max_transitions=5) keeps chronological last 5 transitions
+    p = tmp_path / "trimmed.npz"
+    buf.save(p, max_transitions=5)
+    buf2 = AtariReplayBuffer.load(p)
+    assert len(buf2) == 5
+    assert buf2.ep_starts[0]
+    assert np.array_equal(buf2.actions[:5], np.array([5, 6, 7, 8, 9]) % 18)
 
 
 def test_atari_unified_action_space_and_switching_env() -> None:

@@ -45,16 +45,20 @@ def main() -> None:
     parser.add_argument("--out-dir", type=str, required=True)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--total-steps", type=int, default=2_000_000)
-    parser.add_argument("--learning-starts", type=int, default=20_000)
-    parser.add_argument("--buffer-capacity", type=int, default=250_000)
+    parser.add_argument("--learning-starts", type=int, default=50_000)
+    parser.add_argument("--buffer-capacity", type=int, default=500_000)
+    parser.add_argument("--max-save-replay", type=int, default=250_000)
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--gamma", type=float, default=0.99)
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--adam-eps", type=float, default=1e-8)
-    parser.add_argument("--target-update-freq", type=int, default=1_000)
+    parser.add_argument("--target-update-freq", type=int, default=250)
     parser.add_argument("--train-freq", type=int, default=4)
+    parser.add_argument("--n-step", type=int, default=3)
+    parser.add_argument("--loss-type", type=str, default="mse", choices=["mse", "huber"])
     parser.add_argument("--eps-decay-steps", type=int, default=500_000)
-    parser.add_argument("--eval-every", type=int, default=50_000)
+    parser.add_argument("--eps-end", type=float, default=0.02)
+    parser.add_argument("--eval-every", type=int, default=25_000)
     parser.add_argument("--eval-episodes", type=int, default=10)
     parser.add_argument("--partial-step", type=int, default=300_000, help="Fallback step to snapshot q_partial.pt")
     parser.add_argument(
@@ -94,6 +98,8 @@ def main() -> None:
         target_update_freq=args.target_update_freq,
         double_dqn=not args.vanilla_dqn,
         dueling=args.dueling,
+        n_step=args.n_step,
+        loss_type=args.loss_type,
         adam_eps=args.adam_eps,
         device=args.device,
     )
@@ -110,11 +116,13 @@ def main() -> None:
     ep_count = 0
     best_eval_raw = -float("inf")
     eval_history: list[dict] = []
+    td_losses: list[float] = []
+    mean_qs: list[float] = []
 
     pbar = tqdm(range(1, args.total_steps + 1), desc=f"DQN {args.env_id}")
     for step in pbar:
         frac = min(1.0, step / max(args.eps_decay_steps, 1))
-        eps = 1.0 - frac * (1.0 - 0.01)
+        eps = 1.0 - frac * (1.0 - args.eps_end)
         action = agent.online_net.act(obs, epsilon=eps, rng=rng)
         next_obs, rew, term, trunc, info = env.step(action)
         done = bool(term or trunc)
@@ -143,8 +151,14 @@ def main() -> None:
             ep_raw_ret = 0.0
             ep_clip_ret = 0.0
 
-        if step >= args.learning_starts and step % args.train_freq == 0 and len(buffer) >= args.batch_size:
-            agent.update_step(buffer, rng=rng)
+        if (
+            step >= args.learning_starts
+            and step % args.train_freq == 0
+            and len(buffer) >= max(args.batch_size, args.n_step + 2)
+        ):
+            loss_val = agent.update_step(buffer, rng=rng)
+            td_losses.append(loss_val)
+            mean_qs.append(agent.last_mean_q)
 
         if args.partial_target_raw is None and step == partial_step and not partial_saved:
             agent.save_checkpoint(out_dir / "q_partial.pt", extra={"step": step, "env_id": args.env_id})
@@ -167,21 +181,40 @@ def main() -> None:
                 )
                 partial_saved = True
 
+            mean_td = float(np.mean(td_losses)) if td_losses else 0.0
+            mean_q = float(np.mean(mean_qs)) if mean_qs else 0.0
+            td_losses.clear()
+            mean_qs.clear()
+            buf_pos_rew = int(np.sum(buffer.rewards[: len(buffer)] > 0.0))
+
             rec = {
                 "step": step,
                 "eval_raw_return": raw_mean,
                 "eval_clip_return": clip_mean,
                 "best_eval_raw": best_eval_raw,
+                "mean_td_loss": mean_td,
+                "mean_q": mean_q,
+                "buf_pos_rew": buf_pos_rew,
+                "eps": round(eps, 4),
             }
             eval_history.append(rec)
             logger.log({"type": "eval", **rec})
-            pbar.set_postfix({"eval_raw": f"{raw_mean:.2f}", "best": f"{best_eval_raw:.2f}"})
+            pbar.set_postfix(
+                {
+                    "eval_raw": f"{raw_mean:.2f}",
+                    "best": f"{best_eval_raw:.2f}",
+                    "q": f"{mean_q:.2f}",
+                    "posR": buf_pos_rew,
+                }
+            )
 
             if args.stop_eval_raw is not None and step >= min(500_000, args.total_steps // 2):
                 if raw_mean >= args.stop_eval_raw:
                     consec_stop_hits += 1
                     if consec_stop_hits >= 2:
-                        print(f"\nEarly stopping {args.env_id} at step {step}: eval_raw={raw_mean:.2f} >= {args.stop_eval_raw}")
+                        print(
+                            f"\nEarly stopping {args.env_id} at step {step}: eval_raw={raw_mean:.2f} >= {args.stop_eval_raw}"
+                        )
                         break
                 else:
                     consec_stop_hits = 0
@@ -189,7 +222,7 @@ def main() -> None:
     agent.save_checkpoint(out_dir / "q_final.pt", extra={"step": step, "env_id": args.env_id})
     if not partial_saved and not (out_dir / "q_partial.pt").exists():
         agent.save_checkpoint(out_dir / "q_partial.pt", extra={"step": step, "env_id": args.env_id})
-    buffer.save(out_dir / "replay.npz")
+    buffer.save(out_dir / "replay.npz", max_transitions=args.max_save_replay)
     (out_dir / "eval_history.json").write_text(json.dumps(eval_history, indent=2), encoding="utf-8")
     env.close()
 

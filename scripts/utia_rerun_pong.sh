@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Preserves completed Bowling DQN (runs/atari_sources/bowling/), retrains Pong with
-# fixed Dueling Double DQN (1k-update target sync, eps=1e-8), trains H_pong (+ H_bowling
+# Preserves completed Bowling DQN (runs/atari_sources/bowling/), clears stale Pong
+# artifacts, retrains Pong with CleanRL + 3-step Double DQN, trains H_pong (+ H_bowling
 # if missing), trains Q_Bad_Consistent, and generates reports/gate1/.
 # Usage: GPUS="0" bash scripts/utia_rerun_pong.sh
 source .venv/bin/activate
@@ -11,13 +11,17 @@ mkdir -p runs/atari_sources runs/atari_wms logs reports/gate1
 read -ra GPU_LIST <<< "${GPUS:-0}"
 gpu_for() { echo "${GPU_LIST[$(( $1 % ${#GPU_LIST[@]} ))]}"; }
 
-# 1) Retrain Pong Dueling Double DQN (early-stops once eval_raw >= 19.5 twice)
+# Clear stale Pong checkpoints/logs while preserving Bowling
+rm -f runs/atari_sources/pong/q_best.pt runs/atari_sources/pong/q_partial.pt runs/atari_sources/pong/q_final.pt runs/atari_sources/pong/metrics.jsonl runs/atari_sources/pong/eval_history.json
+
+# 1) Retrain Pong (CleanRL + 3-step Double DQN, 500k replay, 250-update target sync)
 CUDA_VISIBLE_DEVICES=$(gpu_for 0) python scripts/02_train_dqn.py \
   --env-id PongNoFrameskip-v4 --out-dir runs/atari_sources/pong \
-  --dueling --target-update-freq 1000 --adam-eps 1e-8 \
-  --total-steps 1500000 --buffer-capacity 150000 --eps-decay-steps 250000 \
-  --eval-every 25000 --partial-target-raw 0.0 --stop-eval-raw 19.5 \
-  > logs/g1_dqn_pong_v2.log 2>&1
+  --target-update-freq 250 --n-step 3 --loss-type mse --lr 1e-4 --adam-eps 1e-8 \
+  --total-steps 2000000 --buffer-capacity 500000 --learning-starts 50000 \
+  --eps-decay-steps 500000 --eps-end 0.02 --eval-every 25000 \
+  --partial-target-raw 0.0 --stop-eval-raw 19.5 \
+  > logs/g1_dqn_pong_v3.log 2>&1
 
 # 2) Train H_pong (and H_bowling if not already finished)
 CUDA_VISIBLE_DEVICES=$(gpu_for 0) python scripts/03_train_world_model.py \

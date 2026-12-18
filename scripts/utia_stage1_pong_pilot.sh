@@ -10,18 +10,20 @@ mkdir -p runs/atari_sources runs/atari_wms logs reports/gate1
 read -ra GPU_LIST <<< "${GPUS:-0}"
 gpu_for() { echo "${GPU_LIST[$(( $1 % ${#GPU_LIST[@]} ))]}"; }
 
-# 1) Train Pong and Bowling Dueling Double-DQNs in parallel
+# 1) Train Pong and Bowling 3-step Double-DQNs in parallel
 CUDA_VISIBLE_DEVICES=$(gpu_for 0) python scripts/02_train_dqn.py \
   --env-id PongNoFrameskip-v4 --out-dir runs/atari_sources/pong \
-  --dueling --target-update-freq 1000 --adam-eps 1e-8 \
-  --total-steps 1500000 --buffer-capacity 150000 --eps-decay-steps 250000 \
-  --eval-every 25000 --partial-target-raw 0.0 --stop-eval-raw 19.5 \
+  --target-update-freq 250 --n-step 3 --loss-type mse --lr 1e-4 --adam-eps 1e-8 \
+  --total-steps 2000000 --buffer-capacity 500000 --learning-starts 50000 \
+  --eps-decay-steps 500000 --eps-end 0.02 --eval-every 25000 \
+  --partial-target-raw 0.0 --stop-eval-raw 19.5 \
   > logs/g1_dqn_pong.log 2>&1 &
 
 CUDA_VISIBLE_DEVICES=$(gpu_for 1) python scripts/02_train_dqn.py \
   --env-id BowlingNoFrameskip-v4 --out-dir runs/atari_sources/bowling \
-  --dueling --target-update-freq 1000 --adam-eps 1e-8 \
-  --total-steps 2000000 --partial-step 300000 --eps-decay-steps 400000 \
+  --target-update-freq 250 --n-step 3 --loss-type mse --lr 1e-4 --adam-eps 1e-8 \
+  --total-steps 2000000 --buffer-capacity 500000 --learning-starts 50000 \
+  --eps-decay-steps 500000 --eps-end 0.02 --partial-step 300000 \
   > logs/g1_dqn_bowling.log 2>&1 &
 wait
 

@@ -179,6 +179,75 @@ class AtariReplayBuffer:
             self.dones[idxs].copy(),
         )
 
+    def sample_n_step(
+        self,
+        batch_size: int,
+        n_step: int = 3,
+        gamma: float = 0.99,
+        rng: np.random.Generator | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Sample n-step transitions (s, a, r_n, s_next_n, done_n, gamma_n)."""
+        if n_step <= 1:
+            s, a, r, sn, d = self.sample(batch_size, rng=rng)
+            return s, a, r, sn, d, np.full(batch_size, gamma, dtype=np.float32)
+
+        if self.size < n_step + 1:
+            raise ValueError(f"Replay buffer size {self.size} too small for n_step={n_step}")
+        r_gen = rng if rng is not None else np.random.default_rng()
+
+        if self.size < self.capacity:
+            valid_hi = self.size - n_step
+            idxs = r_gen.integers(0, valid_hi, size=batch_size)
+        else:
+            cap = self.capacity
+            idxs = r_gen.integers(0, cap, size=batch_size)
+            bad = ((idxs - self.ptr) % cap < self.stack_size) | (((self.ptr - 1 - idxs) % cap) < n_step)
+            while np.any(bad):
+                idxs[bad] = r_gen.integers(0, cap, size=int(np.sum(bad)))
+                bad = ((idxs - self.ptr) % cap < self.stack_size) | (((self.ptr - 1 - idxs) % cap) < n_step)
+
+        s_list = []
+        sn_list = []
+        act_out = np.empty(batch_size, dtype=np.int64)
+        rew_out = np.empty(batch_size, dtype=np.float32)
+        done_out = np.empty(batch_size, dtype=bool)
+        gamma_out = np.empty(batch_size, dtype=np.float32)
+
+        cap = self.capacity
+        for b, start_idx in enumerate(idxs):
+            i0 = int(start_idx)
+            s_i = self._get_stack(i0)
+            s_list.append(s_i)
+            act_out[b] = self.actions[i0]
+
+            r_acc = 0.0
+            disc = 1.0
+            done_n = False
+            last_idx = i0
+            for k in range(n_step):
+                cur = (i0 + k) % cap
+                r_acc += disc * float(self.rewards[cur])
+                disc *= gamma
+                last_idx = cur
+                if self.dones[cur]:
+                    done_n = True
+                    break
+
+            s_last = s_i if last_idx == i0 else self._get_stack(last_idx)
+            sn_list.append(self._get_next_stack(last_idx, s_last))
+            rew_out[b] = r_acc
+            done_out[b] = done_n
+            gamma_out[b] = disc
+
+        return (
+            np.stack(s_list, axis=0),
+            act_out,
+            rew_out,
+            np.stack(sn_list, axis=0),
+            done_out,
+            gamma_out,
+        )
+
     def sample_sequences(
         self,
         batch_size: int,
@@ -252,29 +321,49 @@ class AtariReplayBuffer:
 
         return np.stack(s0_list, axis=0), act_arr, rew_arr, tgt_arr, done_arr
 
-    def save(self, path: str | Path) -> None:
-        """Persist replay buffer to compressed .npz archive."""
-        n = self.size
+    def save(self, path: str | Path, max_transitions: int | None = None) -> None:
+        """Persist replay buffer chronologically to compressed .npz archive."""
         p = Path(path)
         p.parent.mkdir(parents=True, exist_ok=True)
-        term_keys = np.array(sorted(self.terminal_next_frames.keys()), dtype=np.int64)
+        if self.size < self.capacity:
+            order = np.arange(self.size, dtype=np.int64)
+        else:
+            order = (np.arange(self.capacity, dtype=np.int64) + self.ptr) % self.capacity
+
+        if max_transitions is not None and len(order) > max_transitions:
+            order = order[-int(max_transitions) :]
+
+        n = len(order)
+        ep_starts_out = self.ep_starts[order].copy()
+        if n > 0:
+            ep_starts_out[0] = True
+
+        dones_out = self.dones[order].copy()
+        term_keys_list = []
+        term_vals_list = []
+        for new_i, old_i in enumerate(order):
+            if dones_out[new_i] and int(old_i) in self.terminal_next_frames:
+                term_keys_list.append(new_i)
+                term_vals_list.append(self.terminal_next_frames[int(old_i)])
+
+        term_keys = np.array(term_keys_list, dtype=np.int64)
         term_vals = (
-            np.stack([self.terminal_next_frames[int(k)] for k in term_keys], axis=0)
-            if len(term_keys) > 0
+            np.stack(term_vals_list, axis=0)
+            if len(term_vals_list) > 0
             else np.zeros((0, *self.frame_shape), dtype=np.uint8)
         )
         np.savez_compressed(
             p,
-            frames=self.frames[:n],
-            actions=self.actions[:n],
-            rewards=self.rewards[:n],
-            raw_rewards=self.raw_rewards[:n],
-            dones=self.dones[:n],
-            ep_starts=self.ep_starts[:n],
+            frames=self.frames[order],
+            actions=self.actions[order],
+            rewards=self.rewards[order],
+            raw_rewards=self.raw_rewards[order],
+            dones=dones_out,
+            ep_starts=ep_starts_out,
             term_keys=term_keys,
             term_vals=term_vals,
-            ptr=np.array([self.ptr], dtype=np.int64),
-            size=np.array([self.size], dtype=np.int64),
+            ptr=np.array([0], dtype=np.int64),
+            size=np.array([n], dtype=np.int64),
         )
 
     @classmethod
@@ -305,9 +394,11 @@ class DoubleDQNAgent:
         gamma: float = 0.99,
         lr: float = 1e-4,
         batch_size: int = 32,
-        target_update_freq: int = 1_000,
+        target_update_freq: int = 250,
         double_dqn: bool = True,
         dueling: bool = False,
+        n_step: int = 3,
+        loss_type: str = "mse",
         adam_eps: float = 1e-8,
         grad_clip: float = 10.0,
         device: str | torch.device = "cpu",
@@ -317,6 +408,8 @@ class DoubleDQNAgent:
         self.batch_size = batch_size
         self.target_update_freq = target_update_freq
         self.double_dqn = double_dqn
+        self.n_step = n_step
+        self.loss_type = loss_type
         self.grad_clip = grad_clip
         self.device = torch.device(device)
 
@@ -327,10 +420,19 @@ class DoubleDQNAgent:
 
         self.optimizer = torch.optim.Adam(self.online_net.parameters(), lr=lr, eps=adam_eps)
         self.updates = 0
+        self.last_mean_q = 0.0
 
     def update_step(self, buffer: AtariReplayBuffer, rng: np.random.Generator | None = None) -> float:
-        """Perform one gradient step from replay buffer and return scalar Huber loss."""
-        s, a, r, s_next, done = buffer.sample(self.batch_size, rng=rng)
+        """Perform one gradient step from replay buffer and return scalar TD loss."""
+        if self.n_step > 1:
+            s, a, r, s_next, done, gamma_n = buffer.sample_n_step(
+                self.batch_size, n_step=self.n_step, gamma=self.gamma, rng=rng
+            )
+            g_t = torch.as_tensor(gamma_n, dtype=torch.float32, device=self.device)
+        else:
+            s, a, r, s_next, done = buffer.sample(self.batch_size, rng=rng)
+            g_t = torch.full((self.batch_size,), self.gamma, dtype=torch.float32, device=self.device)
+
         s_t = torch.as_tensor(s, device=self.device)
         a_t = torch.as_tensor(a, dtype=torch.long, device=self.device)
         r_t = torch.as_tensor(r, dtype=torch.float32, device=self.device)
@@ -346,9 +448,9 @@ class DoubleDQNAgent:
                 q_next = self.target_net(sn_t).gather(1, best_next_a).squeeze(1)
             else:
                 q_next = self.target_net(sn_t).max(dim=1).values
-            target = r_t + self.gamma * (1.0 - d_t) * q_next
+            target = r_t + g_t * (1.0 - d_t) * q_next
 
-        loss = F.smooth_l1_loss(q_sa, target)
+        loss = F.mse_loss(q_sa, target) if self.loss_type == "mse" else F.smooth_l1_loss(q_sa, target)
         self.optimizer.zero_grad(set_to_none=True)
         loss.backward()
         if self.grad_clip > 0.0:
@@ -356,6 +458,7 @@ class DoubleDQNAgent:
         self.optimizer.step()
 
         self.updates += 1
+        self.last_mean_q = float(q_sa.detach().mean().item())
         if self.updates % self.target_update_freq == 0:
             self.target_net.load_state_dict(self.online_net.state_dict())
 
