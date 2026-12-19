@@ -17,14 +17,44 @@ mkdir -p runs/atari_exps/gate2b logs reports/gate2b
 read -ra GPU_LIST <<< "${GPUS:-0}"
 gpu_for() { echo "${GPU_LIST[$(( $1 % ${#GPU_LIST[@]} ))]}"; }
 MAX_JOBS=$(( ${#GPU_LIST[@]} * 2 ))
-JOB_IDX=0
+SLOT_PIDS=()
+
+wait_for_slot() {
+  while true; do
+    for (( s=0; s<MAX_JOBS; s++ )); do
+      local pid="${SLOT_PIDS[$s]:-}"
+      if [ -z "$pid" ]; then
+        FREE_SLOT=$s
+        return
+      fi
+      if ! kill -0 "$pid" 2>/dev/null; then
+        wait "$pid"
+        SLOT_PIDS[$s]=""
+        FREE_SLOT=$s
+        return
+      fi
+    done
+    sleep 1
+  done
+}
+
+drain_slots() {
+  for (( s=0; s<MAX_JOBS; s++ )); do
+    local pid="${SLOT_PIDS[$s]:-}"
+    if [ -n "$pid" ]; then
+      wait "$pid"
+      SLOT_PIDS[$s]=""
+    fi
+  done
+}
 
 # 1) High-L sweep: L in {80, 100} on exp1b value_aware_lcb (3 seeds)
 for SEED in 0 1 2; do
   for L in 80 100; do
     OUT="runs/atari_exps/gate2b/exp1b_lcb_L${L}_s${SEED}.json"
     if [ -f "$OUT" ]; then continue; fi
-    GPU=$(gpu_for "$JOB_IDX")
+    wait_for_slot
+    GPU=$(gpu_for "$FREE_SLOT")
     CUDA_VISIBLE_DEVICES=$GPU python scripts/05_run_atari_experiment.py \
       --experiment exp1b --selector value_aware_lcb --horizon-L "$L" \
       --w-M 6.0 --batch-M 8 --select-every-k 4 --seed "$SEED" --episodes 15 \
@@ -36,11 +66,10 @@ for SEED in 0 1 2; do
       --h-other runs/atari_wms/bowling/world_model.pt \
       --out-path "$OUT" \
       > "logs/g2b_exp1b_lcb_L${L}_s${SEED}.log" 2>&1 &
-    JOB_IDX=$((JOB_IDX + 1))
-    if (( JOB_IDX % MAX_JOBS == 0 )); then wait; fi
+    SLOT_PIDS[$FREE_SLOT]=$!
   done
 done
-wait
+drain_slots
 
 # 2) Automatically pick BEST_L from completed exp1b value_aware_lcb runs (Gate 2 + 2B)
 BEST_L=$(python - <<'PY'
@@ -89,14 +118,14 @@ echo "${BEST_L}" > reports/gate2b/best_L.txt
 
 # 3) Apples-to-apples comparison at BEST_L across exp1a & exp1b (3 seeds, 15 eps)
 #    (If BEST_L == 20, Gate 2 already has these; skip guards handle it automatically.)
-JOB_IDX=0
 for SEED in 0 1 2; do
   # exp1a: value_aware_lcb, value_error, model_return
   for SEL in value_aware_lcb value_error model_return; do
     OUT="runs/atari_exps/gate2b/exp1a_${SEL}_L${BEST_L}_s${SEED}.json"
     GATE2_EXISTING="runs/atari_exps/gate2/exp1a_${SEL}_L${BEST_L}_s${SEED}.json"
     if [ -f "$OUT" ] || [ -f "$GATE2_EXISTING" ]; then continue; fi
-    GPU=$(gpu_for "$JOB_IDX")
+    wait_for_slot
+    GPU=$(gpu_for "$FREE_SLOT")
     CUDA_VISIBLE_DEVICES=$GPU python scripts/05_run_atari_experiment.py \
       --experiment exp1a --selector "$SEL" --horizon-L "$BEST_L" \
       --w-M 6.0 --batch-M 8 --select-every-k 4 --seed "$SEED" --episodes 15 \
@@ -108,8 +137,7 @@ for SEED in 0 1 2; do
       --h-other runs/atari_wms/bowling/world_model.pt \
       --out-path "$OUT" \
       > "logs/g2b_exp1a_${SEL}_L${BEST_L}_s${SEED}.log" 2>&1 &
-    JOB_IDX=$((JOB_IDX + 1))
-    if (( JOB_IDX % MAX_JOBS == 0 )); then wait; fi
+    SLOT_PIDS[$FREE_SLOT]=$!
   done
 
   # exp1b: value_error, model_return (value_aware_lcb already exists from Gate 2 / step 1)
@@ -117,7 +145,8 @@ for SEED in 0 1 2; do
     OUT="runs/atari_exps/gate2b/exp1b_${SEL}_L${BEST_L}_s${SEED}.json"
     GATE2_EXISTING="runs/atari_exps/gate2/exp1b_${SEL}_L${BEST_L}_s${SEED}.json"
     if [ -f "$OUT" ] || [ -f "$GATE2_EXISTING" ]; then continue; fi
-    GPU=$(gpu_for "$JOB_IDX")
+    wait_for_slot
+    GPU=$(gpu_for "$FREE_SLOT")
     CUDA_VISIBLE_DEVICES=$GPU python scripts/05_run_atari_experiment.py \
       --experiment exp1b --selector "$SEL" --horizon-L "$BEST_L" \
       --w-M 6.0 --batch-M 8 --select-every-k 4 --seed "$SEED" --episodes 15 \
@@ -129,11 +158,10 @@ for SEED in 0 1 2; do
       --h-other runs/atari_wms/bowling/world_model.pt \
       --out-path "$OUT" \
       > "logs/g2b_exp1b_${SEL}_L${BEST_L}_s${SEED}.log" 2>&1 &
-    JOB_IDX=$((JOB_IDX + 1))
-    if (( JOB_IDX % MAX_JOBS == 0 )); then wait; fi
+    SLOT_PIDS[$FREE_SLOT]=$!
   done
 done
-wait
+drain_slots
 
 python scripts/06_analyze_runs.py --runs-dir runs --out-dir reports/gate2b
 echo "Gate 2B complete! BEST_L=${BEST_L}. Inspect reports/gate2b/report.md (then update Gate 4 --horizon-L if desired)."

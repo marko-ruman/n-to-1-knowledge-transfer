@@ -9,14 +9,44 @@ mkdir -p runs/atari_exps/gate4 runs/atari_wms/pong_fracs logs reports/gate4
 read -ra GPU_LIST <<< "${GPUS:-0}"
 gpu_for() { echo "${GPU_LIST[$(( $1 % ${#GPU_LIST[@]} ))]}"; }
 MAX_JOBS=$(( ${#GPU_LIST[@]} * 2 ))
-JOB_IDX=0
+SLOT_PIDS=()
+
+wait_for_slot() {
+  while true; do
+    for (( s=0; s<MAX_JOBS; s++ )); do
+      local pid="${SLOT_PIDS[$s]:-}"
+      if [ -z "$pid" ]; then
+        FREE_SLOT=$s
+        return
+      fi
+      if ! kill -0 "$pid" 2>/dev/null; then
+        wait "$pid"
+        SLOT_PIDS[$s]=""
+        FREE_SLOT=$s
+        return
+      fi
+    done
+    sleep 1
+  done
+}
+
+drain_slots() {
+  for (( s=0; s<MAX_JOBS; s++ )); do
+    local pid="${SLOT_PIDS[$s]:-}"
+    if [ -n "$pid" ]; then
+      wait "$pid"
+      SLOT_PIDS[$s]=""
+    fi
+  done
+}
 
 # 1) Exp 2A (Cross-game switching: Pong <-> SpaceInvaders <-> StarGunner)
 for SEED in 0 1 2 3 4; do
   for SEL in naive_td model_only sliding_bandit value_error value_aware_lcb; do
     OUT="runs/atari_exps/gate4/exp2a_${SEL}_s${SEED}.json"
     if [ -f "$OUT" ]; then continue; fi
-    GPU=$(gpu_for "$JOB_IDX")
+    wait_for_slot
+    GPU=$(gpu_for "$FREE_SLOT")
     CUDA_VISIBLE_DEVICES=$GPU python scripts/05_run_atari_experiment.py \
       --experiment exp2a --selector "$SEL" --horizon-L 20 --w-M 6.0 --batch-M 8 --select-every-k 4 --seed "$SEED" \
       --episodes 90 --switch-every 30 \
@@ -25,18 +55,18 @@ for SEED in 0 1 2 3 4; do
       --switch-hs runs/atari_wms/pong/world_model.pt runs/atari_wms/space_invaders/world_model.pt runs/atari_wms/star_gunner/world_model.pt \
       --out-path "$OUT" \
       > "logs/g4_exp2a_${SEL}_s${SEED}.log" 2>&1 &
-    JOB_IDX=$((JOB_IDX + 1))
-    if (( JOB_IDX % MAX_JOBS == 0 )); then wait; fi
+    SLOT_PIDS[$FREE_SLOT]=$!
   done
 done
-wait
+drain_slots
 
 # 2) Exp 3 (Bootstrapping on Pong with Online H0)
 for SEED in 0 1 2 3 4; do
   for SEL in naive_td value_error value_aware_lcb; do
     OUT="runs/atari_exps/gate4/exp3_onlineH0_${SEL}_s${SEED}.json"
     if [ -f "$OUT" ]; then continue; fi
-    GPU=$(gpu_for "$JOB_IDX")
+    wait_for_slot
+    GPU=$(gpu_for "$FREE_SLOT")
     CUDA_VISIBLE_DEVICES=$GPU python scripts/05_run_atari_experiment.py \
       --experiment exp3 --selector "$SEL" --horizon-L 20 --w-M 6.0 --batch-M 8 --select-every-k 4 --seed "$SEED" --episodes 120 --online-h0 \
       --target-env PongNoFrameskip-v4 \
@@ -44,11 +74,10 @@ for SEED in 0 1 2 3 4; do
       --h-target runs/atari_wms/pong/world_model.pt \
       --out-path "$OUT" \
       > "logs/g4_exp3_${SEL}_s${SEED}.log" 2>&1 &
-    JOB_IDX=$((JOB_IDX + 1))
-    if (( JOB_IDX % MAX_JOBS == 0 )); then wait; fi
+    SLOT_PIDS[$FREE_SLOT]=$!
   done
 done
-wait
+drain_slots
 
 # 3) Exp 4: Model-Imperfection Robustness Curve (train Pong WMs on 5%, 15%, 30%, 60% data)
 for FRAC in 0.05 0.15 0.30 0.60; do
@@ -63,7 +92,8 @@ for FRAC in 0.05 0.15 0.30 0.60; do
     for SEL in value_error value_aware_lcb; do
       OUT="runs/atari_exps/gate4/exp4_frac${FRAC}_${SEL}_s${SEED}.json"
       if [ -f "$OUT" ]; then continue; fi
-      GPU=$(gpu_for "$JOB_IDX")
+      wait_for_slot
+      GPU=$(gpu_for "$FREE_SLOT")
       CUDA_VISIBLE_DEVICES=$GPU python scripts/05_run_atari_experiment.py \
         --experiment exp1b --selector "$SEL" --horizon-L 20 --w-M 6.0 --batch-M 8 --select-every-k 4 --seed "$SEED" --episodes 15 \
         --q-opt runs/atari_sources/pong/q_best.pt \
@@ -74,11 +104,10 @@ for FRAC in 0.05 0.15 0.30 0.60; do
         --h-other runs/atari_wms/bowling/world_model.pt \
         --out-path "$OUT" \
         > "logs/g4_exp4_${FRAC}_${SEL}_s${SEED}.log" 2>&1 &
-      JOB_IDX=$((JOB_IDX + 1))
-      if (( JOB_IDX % MAX_JOBS == 0 )); then wait; fi
+      SLOT_PIDS[$FREE_SLOT]=$!
     done
   done
-  wait
+  drain_slots
 done
 
 python scripts/06_analyze_runs.py --runs-dir runs --out-dir reports/gate4
