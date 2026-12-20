@@ -48,7 +48,7 @@ for SEED in 0 1 2 3 4; do
     wait_for_slot
     GPU=$(gpu_for "$FREE_SLOT")
     CUDA_VISIBLE_DEVICES=$GPU python scripts/05_run_atari_experiment.py \
-      --experiment exp2a --selector "$SEL" --horizon-L 20 --w-M 6.0 --batch-M 8 --select-every-k 4 --seed "$SEED" \
+      --experiment exp2a --selector "$SEL" --horizon-L 60 --w-M 6.0 --batch-M 8 --select-every-k 4 --seed "$SEED" \
       --episodes 90 --switch-every 30 \
       --switch-envs PongNoFrameskip-v4 SpaceInvadersNoFrameskip-v4 StarGunnerNoFrameskip-v4 \
       --switch-qs runs/atari_sources/pong/q_best.pt runs/atari_sources/space_invaders/q_best.pt runs/atari_sources/star_gunner/q_best.pt \
@@ -68,7 +68,7 @@ for SEED in 0 1 2 3 4; do
     wait_for_slot
     GPU=$(gpu_for "$FREE_SLOT")
     CUDA_VISIBLE_DEVICES=$GPU python scripts/05_run_atari_experiment.py \
-      --experiment exp3 --selector "$SEL" --horizon-L 20 --w-M 6.0 --batch-M 8 --select-every-k 4 --seed "$SEED" --episodes 120 --online-h0 \
+      --experiment exp3 --selector "$SEL" --horizon-L 60 --w-M 6.0 --batch-M 8 --select-every-k 4 --seed "$SEED" --episodes 120 --online-h0 \
       --target-env PongNoFrameskip-v4 \
       --q-partial runs/atari_sources/pong/q_partial.pt \
       --h-target runs/atari_wms/pong/world_model.pt \
@@ -95,7 +95,7 @@ for FRAC in 0.05 0.15 0.30 0.60; do
       wait_for_slot
       GPU=$(gpu_for "$FREE_SLOT")
       CUDA_VISIBLE_DEVICES=$GPU python scripts/05_run_atari_experiment.py \
-        --experiment exp1b --selector "$SEL" --horizon-L 20 --w-M 6.0 --batch-M 8 --select-every-k 4 --seed "$SEED" --episodes 15 \
+        --experiment exp1b --selector "$SEL" --horizon-L 60 --w-M 6.0 --batch-M 8 --select-every-k 4 --seed "$SEED" --episodes 15 \
         --q-opt runs/atari_sources/pong/q_best.pt \
         --q-partial runs/atari_sources/pong/q_partial.pt \
         --q-other runs/atari_sources/bowling/q_best.pt \

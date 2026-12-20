@@ -106,7 +106,7 @@ nvidia-smi   # pick free GPU IDs, e.g. GPUS="0" or GPUS="0 1"
 | **Gate 3** | `scripts/utia_stage3_all_sources.sh` | `SpaceInvaders`, `StarGunner`, `Breakout` DQNs + WMs | `GPUS="0 1" bash scripts/utia_stage3_all_sources.sh` |
 | **Gate 4** | `scripts/utia_stage4_full_sweeps.sh` | 5-seed Exp 2A, Exp 3 (Online `H_0`), Exp 4 | `GPUS="0 1" bash scripts/utia_stage4_full_sweeps.sh` |
 
-> **Important before running Gate 4:** Check `cat reports/gate2b/best_L.txt` and consider updating `--horizon-L` in `scripts/utia_stage4_full_sweeps.sh` from `20` to `40` or `60` (or `BEST_L`).
+> **Gate 4 horizon:** Already updated to `--horizon-L 60` (`BEST_L` from Gate 2B) across `exp2a`, `exp3`, and `exp4`.
 
 ### Switching servers cleanly (shared NFS home)
 1. Stop old server first so two hosts don't overwrite the same files:
