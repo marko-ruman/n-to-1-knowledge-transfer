@@ -75,6 +75,13 @@ def main() -> None:
     )
     parser.add_argument("--vanilla-dqn", action="store_true", help="Disable Double DQN")
     parser.add_argument("--dueling", action="store_true")
+    parser.add_argument(
+        "--wm-explore-steps",
+        type=int,
+        default=0,
+        help="Optional post-training exploratory transitions to save to replay_explore.npz for world-model action coverage",
+    )
+    parser.add_argument("--wm-explore-eps", type=float, default=0.35)
     parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     args = parser.parse_args()
 
@@ -224,6 +231,30 @@ def main() -> None:
         agent.save_checkpoint(out_dir / "q_partial.pt", extra={"step": step, "env_id": args.env_id})
     buffer.save(out_dir / "replay.npz", max_transitions=args.max_save_replay)
     (out_dir / "eval_history.json").write_text(json.dumps(eval_history, indent=2), encoding="utf-8")
+
+    if args.wm_explore_steps > 0:
+        best_ckpt = out_dir / "q_best.pt"
+        explore_net = (
+            DoubleDQNAgent.load_q_network(best_ckpt, device=args.device)
+            if best_ckpt.exists()
+            else agent.online_net
+        )
+        explore_net.eval()
+        exp_buf = AtariReplayBuffer(capacity=args.wm_explore_steps + 100)
+        exp_rng = np.random.default_rng(args.seed + 5000)
+        obs_e, _ = env.reset()
+        ep_start_e = True
+        for _ in tqdm(range(args.wm_explore_steps), desc=f"Explore WM {args.env_id}"):
+            act_e = explore_net.act(obs_e, epsilon=args.wm_explore_eps, rng=exp_rng)
+            next_obs_e, rew_e, term_e, trunc_e, info_e = env.step(act_e)
+            done_e = bool(term_e or trunc_e)
+            raw_r_e = float(info_e.get("raw_reward", rew_e))
+            exp_buf.push(obs_e, act_e, float(rew_e), next_obs_e, done_e, raw_reward=raw_r_e, ep_start=ep_start_e)
+            obs_e = env.reset()[0] if done_e else next_obs_e
+            ep_start_e = done_e
+        exp_buf.save(out_dir / "replay_explore.npz")
+        print(f"Saved {len(exp_buf)} exploratory transitions (eps={args.wm_explore_eps}) to {out_dir / 'replay_explore.npz'}")
+
     env.close()
 
 

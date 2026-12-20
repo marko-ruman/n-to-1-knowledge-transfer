@@ -29,6 +29,7 @@ class WorldModelTrainer:
         reward_loss_weight: float = 0.25,
         done_loss_weight: float = 0.25,
         done_pos_weight: float = 10.0,
+        reward_class_weights: tuple[float, float, float] = (2.5, 0.5, 2.5),
         grad_clip: float = 1.0,
         total_steps: int | None = None,
         use_bf16: bool = True,
@@ -41,6 +42,7 @@ class WorldModelTrainer:
         self.reward_loss_weight = reward_loss_weight
         self.done_loss_weight = done_loss_weight
         self.done_pos_weight = done_pos_weight
+        self.reward_class_weights = tuple(float(w) for w in reward_class_weights)
         self.grad_clip = grad_clip
         self.use_bf16 = use_bf16 and (self.device.type == "cuda")
         # eps=1e-5 prevents AdamW from amplifying rare reward spikes when frame_loss is tiny
@@ -60,7 +62,7 @@ class WorldModelTrainer:
         if self.model.reward_mode == "categorical_3":
             # Map {-1, 0, +1} -> {0, 1, 2}
             cls = torch.clamp(torch.round(target_r), -1, 1).long() + 1
-            weights = torch.tensor([2.5, 0.5, 2.5], device=logits.device, dtype=torch.float32)
+            weights = torch.tensor(self.reward_class_weights, device=logits.device, dtype=torch.float32)
             return F.cross_entropy(logits.float(), cls, weight=weights)
         bins = self.model.symlog_bins.to(logits.device)
         probs = twohot_encode(symlog(target_r.float()), bins)

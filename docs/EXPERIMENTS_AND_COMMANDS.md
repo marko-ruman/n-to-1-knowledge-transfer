@@ -52,13 +52,12 @@ Central lab notebook and copy-paste command sheet for the N-to-1 Knowledge Trans
    - `model_return` (`g_boot`) got **`0.990`** accuracy in `exp1a` on the same rollouts where `value_aware_lcb` got `0.766` at `L = 20`.
    - Test `g_boot - max(beta - 1, 0) * delta_corrected - model_pen` with `beta = 2.0`: check if it retains `~0.98+` in `exp1a` while still crushing `Q_Overoptimistic` (`40.9 - 49.1 = -8.2`) in `exp1b`.
 
-4. **H4 — Improved World Models (`90.5% → 95%+` option if time allows after Gate 4):**
+4. **H4 — Improved World Models (ACTIVE for Gate 3; optional rerun for Pong/Bowling later):**
    - Why `H_pong` currently has slight right-paddle drift at steps 25–40: `replay.npz` stores the last 250k transitions at `ε = 0.02`, so ~98% of transitions come from 2–3 actions (`UP`/`DOWN`/`NOOP`), leaving ~15 equivalent ALE actions under-sampled.
-   - Improvements to test:
-     - Mix **30k–50k exploratory transitions** (`ε = 0.3`) into `replay.npz` for full 18-action coverage.
-     - Extend scheduled-sampling curriculum to `k_roll = 32`, `p_ss = 0.85` and `total_steps = 90k–100k`.
-     - Increase capacity `base_channels: 32 → 48`.
-     - Test unweighted or milder `[1.5, 0.8, 1.5]` class weights in `categorical_3` reward CE to reduce slight probability bias on ambiguous frames.
+   - Now enabled in `scripts/utia_stage3_all_sources.sh` (without touching Gate 1/2 defaults):
+     - Post-DQN **`50k` exploratory transitions (`ε = 0.35`)** saved separately to `replay_explore.npz` and mixed into training batches only (`--extra-prob 0.25`) so `val_buf` PSNR stays apples-to-apples with Gate 1.
+     - **`base_channels = 48`**, **`total_steps = 80k`**, **`motion_weight = 10.0`**, **`p_ss_max = 0.80`**.
+     - Milder **`reward_class_weights = 1.5, 0.8, 1.5`** to reduce probability bias on ambiguous frames.
 
 5. **H5 — Non-Stationary Task Switching (`exp2a` & `exp2b`, Gate 4):**
    - `exp2a`: Cross-game switching `Pong ↔ SpaceInvaders ↔ StarGunner` — expected to decisively beat `sliding_bandit`.

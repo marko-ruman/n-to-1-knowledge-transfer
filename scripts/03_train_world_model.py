@@ -45,6 +45,31 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--base-channels", type=int, default=32)
+    parser.add_argument("--motion-weight", type=float, default=8.0)
+    parser.add_argument(
+        "--reward-class-weights",
+        type=str,
+        default="2.5,0.5,2.5",
+        help="Comma-separated CE weights for {-1, 0, +1} in categorical_3 mode",
+    )
+    parser.add_argument(
+        "--p-ss-max",
+        type=float,
+        default=0.70,
+        help="Scheduled sampling probability in the final k_roll=16 curriculum stage",
+    )
+    parser.add_argument(
+        "--extra-replay",
+        type=str,
+        default="",
+        help="Optional exploratory replay_explore.npz mixed into training batches only (keeps val_buf comparable)",
+    )
+    parser.add_argument(
+        "--extra-prob",
+        type=float,
+        default=0.25,
+        help="Probability of drawing a training batch from --extra-replay when provided",
+    )
     parser.add_argument(
         "--reward-mode", type=str, default="categorical_3", choices=["categorical_3", "symlog_twohot"]
     )
@@ -96,6 +121,15 @@ def main() -> None:
     }
     train_buf.size = train_n
 
+    extra_buf = None
+    if args.extra_replay and Path(args.extra_replay).exists():
+        extra_buf = AtariReplayBuffer.load(args.extra_replay)
+        print(f"Loaded extra exploratory replay ({len(extra_buf)} transitions) from {args.extra_replay} (p={args.extra_prob})")
+
+    rw_parts = [float(x.strip()) for x in args.reward_class_weights.split(",")]
+    if len(rw_parts) != 3:
+        parser.error("--reward-class-weights must have exactly 3 comma-separated floats")
+
     model = AtariWorldModel(
         num_actions=18,
         base_channels=args.base_channels,
@@ -103,7 +137,12 @@ def main() -> None:
         name=args.name,
     )
     trainer = WorldModelTrainer(
-        model=model, lr=args.lr, total_steps=args.total_steps, device=args.device
+        model=model,
+        lr=args.lr,
+        motion_weight=args.motion_weight,
+        reward_class_weights=(rw_parts[0], rw_parts[1], rw_parts[2]),
+        total_steps=args.total_steps,
+        device=args.device,
     )
 
     use_raw = args.reward_mode == "symlog_twohot"
@@ -120,15 +159,17 @@ def main() -> None:
         if frac <= 0.25:
             k_roll, p_ss = 1, 0.0
         elif frac <= 0.50:
-            k_roll, p_ss = 4, 0.25
+            k_roll, p_ss = 4, min(0.30, args.p_ss_max)
         elif frac <= 0.75:
-            k_roll, p_ss = 8, 0.50
+            k_roll, p_ss = 8, min(0.55, args.p_ss_max)
         else:
-            k_roll, p_ss = 16, 0.70
+            k_roll, p_ss = 16, args.p_ss_max
 
-        k_roll = min(k_roll, max(1, train_n - 2))
+        use_extra = extra_buf is not None and (rng.random() < args.extra_prob)
+        src_buf = extra_buf if use_extra else train_buf
+        k_roll = min(k_roll, max(1, len(src_buf) - 2))
         metrics = trainer.train_step_from_buffer(
-            train_buf, batch_size=args.batch_size, rollout_k=k_roll, p_scheduled_sampling=p_ss, rng=rng
+            src_buf, batch_size=args.batch_size, rollout_k=k_roll, p_scheduled_sampling=p_ss, rng=rng
         )
         if step % args.log_every == 0 or step == args.total_steps:
             rec = {"step": step, "k_roll": k_roll, "p_ss": p_ss, **metrics}
