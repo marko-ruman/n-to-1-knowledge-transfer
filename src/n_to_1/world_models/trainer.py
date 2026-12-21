@@ -57,7 +57,11 @@ class WorldModelTrainer:
             self.use_amp = False
             self.scaler: torch.amp.GradScaler | None = None
             self.amp_label = "fp32"
-        elif amp_mode == "bf16" or (amp_mode == "auto" and torch.cuda.is_bf16_supported()):
+        elif amp_mode == "bf16" or (
+            amp_mode == "auto"
+            and torch.cuda.get_device_capability(self.device)[0] >= 8
+            and torch.cuda.is_bf16_supported()
+        ):
             self.amp_dtype = torch.bfloat16
             self.use_amp = True
             self.scaler = None
