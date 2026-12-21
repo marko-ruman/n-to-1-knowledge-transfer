@@ -74,3 +74,35 @@ def test_random_tie_breaking_on_identical_models() -> None:
         res = sel.select(candidates, [tr])
         picks.add(res.selected_index)
     assert picks == {0, 1}
+
+
+def test_sliding_bandit_expires_stale_arms_globally() -> None:
+    """Global SW-UCB must expire unpulled arms after bandit_window steps so it re-explores."""
+    candidates = [
+        CandidateSkill("Arm0", None, None),
+        CandidateSkill("Arm1", None, None),
+        CandidateSkill("Arm2", None, None),
+    ]
+    cfg = SelectionConfig(horizon_L=1, batch_M=1, bandit_window=10, bandit_c=1.0)
+    sel = build_selector("sliding_bandit", cfg, seed=0)
+
+    # Previously Arm1 and Arm2 performed poorly, then Arm0 was pulled 10 consecutive times.
+    sel.observe_reward(1, -1.0)
+    sel.observe_reward(2, -1.0)
+    for _ in range(10):
+        sel.observe_reward(0, 0.0)
+
+    # Arm1 and Arm2 must have expired from the global window and be marked inf for re-exploration.
+    res = sel.select(candidates, [], force=True)
+    assert res.selected_index in (1, 2)
+    assert np.isinf(res.diagnostics[res.selected_index].score)
+
+    # After observing a strong reward on Arm1 and a weak one on Arm2 within the window,
+    # Arm1 should remain preferred over stale-free Arm0 once all are populated.
+    for _ in range(4):
+        sel.observe_reward(1, 1.0)
+    for _ in range(4):
+        sel.observe_reward(2, -1.0)
+    sel.observe_reward(0, 0.0)
+    res2 = sel.select(candidates, [], force=True)
+    assert res2.selected_index == 1

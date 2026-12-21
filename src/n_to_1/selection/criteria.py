@@ -147,35 +147,40 @@ class ModelErrorOnlySelector(BaseSelector):
 
 
 class SlidingBanditSelector(BaseSelector):
-    """Model-free sliding-window UCB over empirical per-step rewards (EF-OnTL / PPR style)."""
+    """Model-free global sliding-window UCB (Garivier & Moulines, 2008 SW-UCB).
+
+    Maintains a single global FIFO window of the last `bandit_window` transitions
+    across all arms so stale rewards from inactive tasks expire automatically.
+    """
 
     name = "sliding_bandit"
 
     def __init__(self, config: SelectionConfig, seed: int = 0) -> None:
         super().__init__(config, seed=seed)
-        self._history: dict[int, deque[float]] = {}
+        self._window: deque[tuple[int, float]] = deque(maxlen=self.config.bandit_window)
         self._total_pulls: int = 0
 
     def reset(self) -> None:
         super().reset()
-        self._history.clear()
+        self._window.clear()
         self._total_pulls = 0
 
     def observe_reward(self, selected_index: int, reward: float, done: bool = False) -> None:
-        if selected_index not in self._history:
-            self._history[selected_index] = deque(maxlen=self.config.bandit_window)
-        self._history[selected_index].append(float(reward))
+        self._window.append((int(selected_index), float(reward)))
         self._total_pulls += 1
 
     def _select_impl(self, candidates, transitions, device=None, override_model=None, oracle_index=None):
         diags = self._empty_diagnostics(candidates)
         n = len(candidates)
-        for i in range(n):
-            if i not in self._history:
-                self._history[i] = deque(maxlen=self.config.bandit_window)
+        counts = [0] * n
+        sums = [0.0] * n
+        for arm_idx, rew in self._window:
+            if 0 <= arm_idx < n:
+                counts[arm_idx] += 1
+                sums[arm_idx] += rew
 
-        # Pull each untried arm once first (break ties randomly)
-        untried = [i for i in range(n) if len(self._history[i]) == 0]
+        # Pull any arm absent from (or expired out of) the global window first
+        untried = [i for i in range(n) if counts[i] == 0]
         if untried:
             pick = int(self._rng.choice(untried))
             diags[pick].score = float("inf")
@@ -186,12 +191,11 @@ class SlidingBanditSelector(BaseSelector):
                 diagnostics=diags,
             )
 
-        total_w = sum(len(self._history[i]) for i in range(n))
+        total_w = sum(counts)
         ucb_scores = []
         for i in range(n):
-            hist = self._history[i]
-            mean_r = float(np.mean(hist))
-            bonus = self.config.bandit_c * float(np.sqrt(np.log(max(total_w, 1) + 1.0) / len(hist)))
+            mean_r = sums[i] / counts[i]
+            bonus = self.config.bandit_c * float(np.sqrt(np.log(max(total_w, 1) + 1.0) / counts[i]))
             score = mean_r + bonus
             diags[i].score = score
             ucb_scores.append(score)
