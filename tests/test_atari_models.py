@@ -171,3 +171,56 @@ def test_atari_unified_action_space_and_switching_env() -> None:
     obs2, info2 = sw.reset()
     assert info2["active_task_idx"] == 1
     sw.close()
+
+
+def test_action_permuted_wrappers_and_neural_eval() -> None:
+    import importlib.util
+    from pathlib import Path
+    from n_to_1.selection.rollout_engine import evaluate_candidates_neural
+
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "05_run_atari_experiment.py"
+    spec = importlib.util.spec_from_file_location("run_atari_exp", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    perm = mod.PONG_FLIP_PERM
+    assert len(perm) == 18
+    assert sorted(perm) == list(range(18))
+    assert all(perm[perm[a]] == a for a in range(18))
+
+    q_base = NatureQNetwork(4, 18).eval()
+    wm_base = AtariWorldModel(num_actions=18, base_channels=16, cond_dim=64).eval()
+    q_perm = mod.ActionPermutedQ(q_base, perm).eval()
+    wm_perm = mod.ActionPermutedWM(wm_base, perm, name="H_flipped").eval()
+
+    x = torch.rand(2, 4, 84, 84)
+    q_orig = q_base(x)
+    q_mapped = q_perm(x)
+    assert torch.allclose(q_mapped[:, 2], q_orig[:, 5])
+    assert torch.allclose(q_mapped[:, 5], q_orig[:, 2])
+
+    a = torch.tensor([2, 5], dtype=torch.long)
+    a_mapped = torch.tensor([perm[2], perm[5]], dtype=torch.long)
+    nf_p, rl_p, dl_p = wm_perm(x, a)
+    nf_b, rl_b, dl_b = wm_base(x, a_mapped)
+    assert torch.allclose(nf_p, nf_b)
+    assert torch.allclose(rl_p, rl_b)
+    assert torch.allclose(dl_p, dl_b)
+
+    tr_list = [
+        Transition(
+            state=np.random.randint(0, 255, (4, 84, 84), dtype=np.uint8),
+            action=2,
+            reward=0.0,
+            next_state=np.random.randint(0, 255, (4, 84, 84), dtype=np.uint8),
+            done=False,
+        )
+        for _ in range(3)
+    ]
+    cands = [CandidateSkill("Q_Normal", q_base, wm_base), CandidateSkill("Q_Flipped", q_perm, wm_perm)]
+    cfg = SelectionConfig(horizon_L=4, batch_M=3, gamma=0.99, use_bf16=False)
+    diags, best_idx = evaluate_candidates_neural(cands, tr_list, cfg, device="cpu")
+    assert len(diags) == 2
+    assert best_idx in (0, 1)
+    assert all(np.isfinite(d.delta_corrected) and np.isfinite(d.eps_m) for d in diags)

@@ -104,6 +104,7 @@ nvidia-smi   # pick free GPU IDs, e.g. GPUS="0" or GPUS="0 1"
 | **Gate 2** | `scripts/utia_stage2_pong_exp1.sh` | Exp 1A/1B (3 seeds) + `L ∈ {1..60}` | `GPUS="0 1" bash scripts/utia_stage2_pong_exp1.sh` |
 | **Gate 2B** | `scripts/utia_stage2b_high_L.sh` | `L ∈ {80, 100}` (3 seeds) + auto `BEST_L` fair baselines | `GPUS="0 1" bash scripts/utia_stage2b_high_L.sh` |
 | **Gate 3** | `scripts/utia_stage3_all_sources.sh` | `SpaceInvaders`, `StarGunner`, `Breakout` DQNs + WMs | `GPUS="0 1" bash scripts/utia_stage3_all_sources.sh` |
+| **Gate 4A (Pilot)** | `scripts/utia_stage4a_pilot.sh` | 1-seed `exp2a`, `exp2a_hard` (Opt+Partial), `exp2b` (`UP↔DOWN`) at `L=60`, `k=8` | `GPUS="1" bash scripts/utia_stage4a_pilot.sh` |
 | **Gate 4** | `scripts/utia_stage4_full_sweeps.sh` | 5-seed Exp 2A, Exp 3 (Online `H_0`), Exp 4 | `GPUS="0 1" bash scripts/utia_stage4_full_sweeps.sh` |
 
 > **Gate 4 horizon:** Already updated to `--horizon-L 60` (`BEST_L` from Gate 2B) across `exp2a`, `exp3`, and `exp4`.

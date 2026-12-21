@@ -6,6 +6,7 @@ import argparse
 import json
 from collections import defaultdict
 from pathlib import Path
+from typing import Sequence
 
 import numpy as np
 import torch
@@ -20,6 +21,9 @@ from n_to_1.world_models.trainer import WorldModelTrainer
 from n_to_1.world_models.unet_world_model import AtariWorldModel
 
 
+PONG_FLIP_PERM = [0, 1, 5, 4, 3, 2, 9, 8, 7, 6, 13, 12, 11, 10, 17, 16, 15, 14]
+
+
 class BiasShiftedQ(nn.Module):
     """Wraps a Q-network and adds constant hallucination bias +B (for Q_Overoptimistic)."""
 
@@ -30,6 +34,53 @@ class BiasShiftedQ(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.base(x) + self.bias
+
+
+class ActionPermutedQ(nn.Module):
+    """Wraps a Q-network so Q'(s, a) = Q(s, perm[a]) (for exact involution action-swap tasks)."""
+
+    def __init__(self, base: nn.Module, perm: Sequence[int]) -> None:
+        super().__init__()
+        self.base = base
+        self.register_buffer("perm_idx", torch.tensor(list(perm), dtype=torch.long))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.base(x)[:, self.perm_idx]
+
+
+class ActionPermutedWM(nn.Module):
+    """Wraps a world model so H'(s, a) = H(s, perm[a]) (coupled with ActionPermutedQ)."""
+
+    def __init__(self, base: AtariWorldModel, perm: Sequence[int], name: str = "H_perm") -> None:
+        super().__init__()
+        self.base = base
+        self.name = name
+        self.register_buffer("perm_idx", torch.tensor(list(perm), dtype=torch.long))
+
+    def _map_action(self, action: torch.Tensor) -> torch.Tensor:
+        return self.perm_idx[action.long()]
+
+    def forward(
+        self, state: torch.Tensor, action: torch.Tensor, clamp_output: bool = True
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return self.base(state, self._map_action(action), clamp_output=clamp_output)
+
+    def step(
+        self, state: torch.Tensor, action: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return self.base.step(state, self._map_action(action))
+
+    def predict_one_step_errors(
+        self,
+        state: torch.Tensor,
+        action: torch.Tensor,
+        reward: torch.Tensor,
+        next_state: torch.Tensor,
+        done: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return self.base.predict_one_step_errors(
+            state, self._map_action(action), reward, next_state, done
+        )
 
 
 def _load_q(path: str, device: str) -> nn.Module:
@@ -178,7 +229,12 @@ def run_atari_eval_episodes(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run Atari N-to-1 Transfer Experiments")
-    parser.add_argument("--experiment", type=str, required=True, choices=["exp1a", "exp1b", "exp2a", "exp2b", "exp3"])
+    parser.add_argument(
+        "--experiment",
+        type=str,
+        required=True,
+        choices=["exp1a", "exp1b", "exp2a", "exp2a_hard", "exp2b", "exp3"],
+    )
     parser.add_argument("--selector", type=str, default="value_aware_lcb")
     parser.add_argument("--horizon-L", type=int, default=20, help="Arbitrary rollout horizon L >= 1")
     parser.add_argument("--batch-M", type=int, default=8)
@@ -212,6 +268,7 @@ def main() -> None:
         default=["PongNoFrameskip-v4", "SpaceInvadersNoFrameskip-v4", "StarGunnerNoFrameskip-v4"],
     )
     parser.add_argument("--switch-qs", nargs="+", default=[])
+    parser.add_argument("--switch-partial-qs", nargs="+", default=[])
     parser.add_argument("--switch-hs", nargs="+", default=[])
     args = parser.parse_args()
 
@@ -269,21 +326,45 @@ def main() -> None:
         )
         env.close()
 
-    elif args.experiment in ("exp2a", "exp2b"):
-        action_maps = None
-        env_ids = args.switch_envs
+    elif args.experiment in ("exp2a", "exp2a_hard", "exp2b"):
         if args.experiment == "exp2b":
             env_ids = [args.target_env, args.target_env]
-            perm = [(i + 1) % 18 for i in range(18)]
-            action_maps = [list(range(18)), perm]
-
-        env = SwitchingAtariEnv(
-            env_ids, switch_every_episodes=args.switch_every, seed=args.seed, action_maps=action_maps
-        )
-        candidates = [
-            CandidateSkill(f"Q_Task{i}", _load_q(qp, args.device), _load_wm(hp, args.device, f"H{i}"))
-            for i, (qp, hp) in enumerate(zip(args.switch_qs, args.switch_hs))
-        ]
+            action_maps = [list(range(18)), PONG_FLIP_PERM]
+            env = SwitchingAtariEnv(
+                env_ids, switch_every_episodes=args.switch_every, seed=args.seed, action_maps=action_maps
+            )
+            q0_path = args.q_opt if args.q_opt else args.switch_qs[0]
+            h0_path = args.h_target if args.h_target else args.switch_hs[0]
+            q0 = _load_q(q0_path, args.device)
+            h0 = _load_wm(h0_path, args.device, "H_normal")
+            candidates = [
+                CandidateSkill("Q_Normal", q0, h0),
+                CandidateSkill(
+                    "Q_Flipped",
+                    ActionPermutedQ(q0, PONG_FLIP_PERM).to(args.device).eval(),
+                    ActionPermutedWM(h0, PONG_FLIP_PERM, name="H_flipped").to(args.device).eval(),
+                ),
+            ]
+        elif args.experiment == "exp2a_hard":
+            env = SwitchingAtariEnv(
+                args.switch_envs, switch_every_episodes=args.switch_every, seed=args.seed
+            )
+            h_models = [_load_wm(hp, args.device, f"H{i}") for i, hp in enumerate(args.switch_hs)]
+            candidates = [
+                CandidateSkill(f"Q_Opt_Task{i}", _load_q(qp, args.device), h_models[i])
+                for i, qp in enumerate(args.switch_qs)
+            ] + [
+                CandidateSkill(f"Q_Part_Task{i}", _load_q(pp, args.device), h_models[i])
+                for i, pp in enumerate(args.switch_partial_qs)
+            ]
+        else:
+            env = SwitchingAtariEnv(
+                args.switch_envs, switch_every_episodes=args.switch_every, seed=args.seed
+            )
+            candidates = [
+                CandidateSkill(f"Q_Task{i}", _load_q(qp, args.device), _load_wm(hp, args.device, f"H{i}"))
+                for i, (qp, hp) in enumerate(zip(args.switch_qs, args.switch_hs))
+            ]
         res = run_atari_eval_episodes(
             env,
             candidates,
@@ -299,8 +380,16 @@ def main() -> None:
         env = make_atari_env(args.target_env, seed=args.seed, clip_rewards=True, full_action_space=True)
         h_tgt = _load_wm(args.h_target, args.device, "H_source")
         q_part = _load_q(args.q_partial, args.device)
-        q0_agent = DoubleDQNAgent(num_actions=18, device=args.device)
-        q0_buffer = AtariReplayBuffer(capacity=100_000)
+        q0_agent = DoubleDQNAgent(
+            num_actions=18,
+            lr=1e-4,
+            target_update_freq=250,
+            n_step=3,
+            loss_type="mse",
+            adam_eps=1e-8,
+            device=args.device,
+        )
+        q0_buffer = AtariReplayBuffer(capacity=200_000)
 
         if args.online_h0:
             h0 = AtariWorldModel(num_actions=18, name="H0_online").to(args.device)
