@@ -224,3 +224,107 @@ def test_action_permuted_wrappers_and_neural_eval() -> None:
     assert len(diags) == 2
     assert best_idx in (0, 1)
     assert all(np.isfinite(d.delta_corrected) and np.isfinite(d.eps_m) for d in diags)
+
+
+def test_world_model_v2_features_calibration_and_v1_compat(tmp_path) -> None:
+    import importlib.util
+    from pathlib import Path
+
+    torch.manual_seed(0)
+    x = torch.rand(2, 4, 84, 84)
+    a = torch.tensor([1, 4], dtype=torch.long)
+
+    # 1) Simulate legacy v1 checkpoint without v2 config keys and verify strict load
+    wm_v1 = AtariWorldModel(num_actions=18, base_channels=16, cond_dim=64, name="H_v1").eval()
+    v1_path = tmp_path / "wm_v1.pt"
+    wm_v1.save(v1_path)
+    ckpt = torch.load(v1_path, map_location="cpu", weights_only=False)
+    for k in ("use_coord_conv", "use_bottleneck_attn", "multiscale_reward_head", "reward_logit_offset"):
+        ckpt["config"].pop(k, None)
+    torch.save(ckpt, v1_path)
+    wm_v1_loaded = AtariWorldModel.load(v1_path, device="cpu")
+    nf1, rl1, dl1 = wm_v1(x, a)
+    nf1_l, rl1_l, dl1_l = wm_v1_loaded(x, a)
+    assert torch.allclose(nf1, nf1_l)
+    assert torch.allclose(rl1, rl1_l)
+    assert torch.allclose(dl1, dl1_l)
+    assert wm_v1_loaded.mid_attn is None
+    assert wm_v1_loaded.reward_logit_offset is None
+
+    # 2) Exact Bayes logit calibration math under weighted cross-entropy
+    weights = (2.5, 0.5, 2.5)
+    offsets = tuple(float(np.log(w)) for w in weights)
+    true_p = torch.tensor([[0.0, 0.95, 0.05]], dtype=torch.float32)
+    w_t = torch.tensor([weights], dtype=torch.float32)
+    bayes_opt_logits = torch.log((true_p * w_t).clamp(min=1e-12))
+
+    wm_uncal = AtariWorldModel(num_actions=18, base_channels=16, cond_dim=64).eval()
+    wm_cal = AtariWorldModel(
+        num_actions=18,
+        base_channels=16,
+        cond_dim=64,
+        use_coord_conv=True,
+        use_bottleneck_attn=True,
+        multiscale_reward_head=True,
+        reward_logit_offset=offsets,
+        name="H_v2",
+    ).eval()
+    uncal_exp = float(wm_uncal.expected_reward_from_logits(bayes_opt_logits).item())
+    cal_exp = float(wm_cal.expected_reward_from_logits(bayes_opt_logits).item())
+    assert uncal_exp > 0.15  # Uncalibrated weighted CE inflates expected reward
+    assert abs(cal_exp - 0.05) < 1e-5
+
+    # 3) Save/reload v2 checkpoint + ActionPermutedWM compatibility
+    v2_path = tmp_path / "wm_v2.pt"
+    wm_cal.save(v2_path)
+    wm_v2_loaded = AtariWorldModel.load(v2_path, device="cpu")
+    assert wm_v2_loaded.use_coord_conv and wm_v2_loaded.use_bottleneck_attn and wm_v2_loaded.multiscale_reward_head
+    nf2, rl2, dl2 = wm_cal(x, a)
+    nf2_l, rl2_l, dl2_l = wm_v2_loaded(x, a)
+    assert nf2.shape == (2, 1, 84, 84) and nf2.min() >= 0.0 and nf2.max() <= 1.0
+    assert torch.allclose(nf2, nf2_l)
+    assert torch.allclose(rl2, rl2_l)
+    assert torch.allclose(dl2, dl2_l)
+
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "05_run_atari_experiment.py"
+    spec = importlib.util.spec_from_file_location("run_atari_exp_v2", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    wm_perm = mod.ActionPermutedWM(wm_v2_loaded, mod.PONG_FLIP_PERM, name="H_v2_flip").eval()
+    nf_p, rl_p, dl_p = wm_perm(x, torch.tensor([2, 5], dtype=torch.long))
+    nf_b, rl_b, dl_b = wm_v2_loaded(x, torch.tensor([mod.PONG_FLIP_PERM[2], mod.PONG_FLIP_PERM[5]], dtype=torch.long))
+    assert torch.allclose(nf_p, nf_b) and torch.allclose(rl_p, rl_b) and torch.allclose(dl_p, dl_b)
+
+    # 4) Live chunked BPTT + foreground/sprite weighting training step + GIF export
+    trainer = WorldModelTrainer(
+        wm_cal,
+        lr=1e-3,
+        motion_weight=20.0,
+        foreground_weight=8.0,
+        static_clip=0.0,
+        smooth_l1_beta=0.005,
+        bptt_chunk=3,
+        reward_class_weights=weights,
+        use_bf16=False,
+        device="cpu",
+    )
+    assert trainer.amp_label == "fp32" and trainer.scaler is None
+    buf = AtariReplayBuffer(capacity=50)
+    obs = np.zeros((4, 84, 84), dtype=np.uint8)
+    for t in range(25):
+        nxt = obs.copy()
+        nxt[-1, 20:22, 20 + t : 22 + t] = 255
+        buf.push(obs, 1, 1.0 if (t % 6 == 0) else 0.0, nxt, done=(t == 24), ep_start=(t == 0))
+        obs = nxt
+
+    metrics = trainer.train_step_from_buffer(buf, batch_size=2, rollout_k=6, p_scheduled_sampling=0.5)
+    assert np.isfinite(metrics["loss"])
+    assert wm_cal.mid_attn is not None
+    assert wm_cal.mid_attn.proj.weight.grad is not None and torch.any(wm_cal.mid_attn.proj.weight.grad != 0)
+    assert wm_cal.reward_head[0].weight.grad is not None and torch.any(wm_cal.reward_head[0].weight.grad != 0)
+
+    s0, act, rew, tgt, _ = buf.sample_sequences(1, seq_len=5)
+    gif_path = tmp_path / "diag_v2.gif"
+    trainer.save_rollout_gif(s0, act, tgt, gif_path)
+    assert gif_path.exists()

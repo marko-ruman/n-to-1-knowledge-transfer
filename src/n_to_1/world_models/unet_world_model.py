@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Sequence
 
 import torch
 import torch.nn as nn
@@ -60,6 +60,33 @@ class FiLMResBlock(nn.Module):
         return x + h
 
 
+class BottleneckSelfAttention(nn.Module):
+    """Lightweight multi-head self-attention at the spatial bottleneck with zero-init residual."""
+
+    def __init__(self, channels: int, num_heads: int = 4, groups: int = 8) -> None:
+        super().__init__()
+        g = min(groups, channels)
+        while channels % g != 0 and g > 1:
+            g -= 1
+        self.num_heads = num_heads if (channels % num_heads == 0) else 1
+        self.head_dim = channels // self.num_heads
+        self.norm = nn.GroupNorm(g, channels)
+        self.qkv = nn.Conv2d(channels, channels * 3, kernel_size=1)
+        self.proj = nn.Conv2d(channels, channels, kernel_size=1)
+        nn.init.zeros_(self.proj.weight)
+        nn.init.zeros_(self.proj.bias)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b, c, h, w = x.shape
+        n = h * w
+        qkv = self.qkv(self.norm(x))
+        qkv = qkv.reshape(b, 3, self.num_heads, self.head_dim, n).permute(1, 0, 2, 4, 3)
+        q, k, v = qkv[0], qkv[1], qkv[2]  # [B, heads, H*W, head_dim]
+        attn = F.scaled_dot_product_attention(q, k, v)
+        out = attn.permute(0, 1, 3, 2).reshape(b, c, h, w)
+        return x + self.proj(out)
+
+
 class AtariWorldModel(nn.Module):
     """Action-conditional Residual U-Net predicting next frame, reward, and done."""
 
@@ -72,6 +99,10 @@ class AtariWorldModel(nn.Module):
         num_symlog_bins: int = 41,
         symlog_range: float = 10.0,
         name: str = "H",
+        use_coord_conv: bool = False,
+        use_bottleneck_attn: bool = False,
+        multiscale_reward_head: bool = False,
+        reward_logit_offset: Sequence[float] | None = None,
     ) -> None:
         super().__init__()
         self.num_actions = num_actions
@@ -79,6 +110,12 @@ class AtariWorldModel(nn.Module):
         self.cond_dim = cond_dim
         self.reward_mode = reward_mode
         self.name = name
+        self.use_coord_conv = bool(use_coord_conv)
+        self.use_bottleneck_attn = bool(use_bottleneck_attn)
+        self.multiscale_reward_head = bool(multiscale_reward_head)
+        self.reward_logit_offset: tuple[float, ...] | None = (
+            tuple(float(v) for v in reward_logit_offset) if reward_logit_offset is not None else None
+        )
 
         c1, c2, c3, c4 = base_channels, base_channels * 2, base_channels * 4, base_channels * 6
 
@@ -90,7 +127,13 @@ class AtariWorldModel(nn.Module):
         )
 
         # Encoder: 84 -> 42 -> 21 -> 11
-        self.enc_in = nn.Conv2d(4, c1, kernel_size=3, padding=1)
+        in_ch = 6 if self.use_coord_conv else 4
+        self.enc_in = nn.Conv2d(in_ch, c1, kernel_size=3, padding=1)
+        if self.use_coord_conv:
+            ys = torch.linspace(-1.0, 1.0, 84)
+            xs = torch.linspace(-1.0, 1.0, 84)
+            yy, xx = torch.meshgrid(ys, xs, indexing="ij")
+            self.register_buffer("coord_grid", torch.stack([yy, xx], dim=0).unsqueeze(0))
         self.enc1 = FiLMResBlock(c1, cond_dim)
         self.down1 = nn.Conv2d(c1, c2, kernel_size=4, stride=2, padding=1)  # 84 -> 42
         self.enc2 = FiLMResBlock(c2, cond_dim)
@@ -100,6 +143,7 @@ class AtariWorldModel(nn.Module):
 
         # Bottleneck
         self.mid1 = FiLMResBlock(c4, cond_dim)
+        self.mid_attn = BottleneckSelfAttention(c4, num_heads=4) if self.use_bottleneck_attn else None
         self.mid2 = FiLMResBlock(c4, cond_dim)
 
         # Decoder: 11 -> 21 -> 42 -> 84
@@ -115,28 +159,34 @@ class AtariWorldModel(nn.Module):
         nn.init.zeros_(self.frame_head.weight)
         nn.init.zeros_(self.frame_head.bias)
 
-        head_in = c4 * 2 + cond_dim
+        if self.multiscale_reward_head:
+            head_in = 2 * (c4 + c2 + c1) + 3 + cond_dim
+            rew_hidden, done_hidden = 192, 96
+        else:
+            head_in = c4 * 2 + cond_dim
+            rew_hidden, done_hidden = 128, 64
+
         if reward_mode == "categorical_3":
             self.reward_head = nn.Sequential(
-                nn.Linear(head_in, 128),
+                nn.Linear(head_in, rew_hidden),
                 nn.SiLU(),
-                nn.Linear(128, 3),  # logits for {-1, 0, +1}
+                nn.Linear(rew_hidden, 3),  # logits for {-1, 0, +1}
             )
             self.register_buffer("symlog_bins", torch.empty(0))
         elif reward_mode == "symlog_twohot":
             self.reward_head = nn.Sequential(
-                nn.Linear(head_in, 128),
+                nn.Linear(head_in, rew_hidden),
                 nn.SiLU(),
-                nn.Linear(128, num_symlog_bins),
+                nn.Linear(rew_hidden, num_symlog_bins),
             )
             self.register_buffer("symlog_bins", torch.linspace(-symlog_range, symlog_range, num_symlog_bins))
         else:
             raise ValueError(f"Unsupported reward_mode: {reward_mode}")
 
         self.done_head = nn.Sequential(
-            nn.Linear(head_in, 64),
+            nn.Linear(head_in, done_hidden),
             nn.SiLU(),
-            nn.Linear(64, 1),
+            nn.Linear(done_hidden, 1),
         )
 
     def _normalize_state(self, state: torch.Tensor) -> torch.Tensor:
@@ -151,18 +201,21 @@ class AtariWorldModel(nn.Module):
         s = self._normalize_state(state)
         cond = self.act_embed(action.long())
 
-        h1 = self.enc1(self.enc_in(s), cond)
+        enc_x = s
+        if self.use_coord_conv:
+            grid = self.coord_grid.to(device=s.device, dtype=s.dtype)
+            if s.shape[2:] != grid.shape[2:]:
+                grid = F.interpolate(grid, size=s.shape[2:], mode="bilinear", align_corners=True)
+            enc_x = torch.cat([s, grid.expand(s.shape[0], -1, -1, -1)], dim=1)
+
+        h1 = self.enc1(self.enc_in(enc_x), cond)
         h2 = self.enc2(self.down1(h1), cond)
         h3 = self.enc3(self.down2(h2), cond)
         z = self.down3(h3)
-        z = self.mid2(self.mid1(z, cond), cond)
-
-        # Predict reward & done from pooled bottleneck + action embedding
-        z_avg = z.mean(dim=(2, 3))
-        z_max = z.amax(dim=(2, 3))
-        feat = torch.cat([z_avg, z_max, cond], dim=1)
-        reward_logits = self.reward_head(feat)
-        done_logit = self.done_head(feat).squeeze(1)
+        z = self.mid1(z, cond)
+        if self.mid_attn is not None:
+            z = self.mid_attn(z)
+        z = self.mid2(z, cond)
 
         # U-Net decoder
         u3 = F.interpolate(z, size=h3.shape[2:], mode="nearest")
@@ -176,12 +229,37 @@ class AtariWorldModel(nn.Module):
 
         delta_f = self.frame_head(u1)
         next_frame = s[:, -1:] + delta_f
+
+        # Predict reward & done
+        z_avg = z.mean(dim=(2, 3))
+        z_max = z.amax(dim=(2, 3))
+        if self.multiscale_reward_head:
+            u2_avg = u2.mean(dim=(2, 3))
+            u2_max = u2.amax(dim=(2, 3))
+            u1_avg = u1.mean(dim=(2, 3))
+            u1_max = u1.amax(dim=(2, 3))
+            delta_abs = delta_f.abs()
+            delta_stats = torch.cat(
+                [delta_abs.mean(dim=(2, 3)), delta_abs.amax(dim=(2, 3)), delta_f.mean(dim=(2, 3))],
+                dim=1,
+            )
+            feat = torch.cat([z_avg, z_max, u2_avg, u2_max, u1_avg, u1_max, delta_stats, cond], dim=1)
+        else:
+            feat = torch.cat([z_avg, z_max, cond], dim=1)
+
+        reward_logits = self.reward_head(feat)
+        done_logit = self.done_head(feat).squeeze(1)
+
         if clamp_output:
             next_frame = torch.clamp(next_frame, 0.0, 1.0)
         return next_frame, reward_logits, done_logit
 
     def expected_reward_from_logits(self, reward_logits: torch.Tensor) -> torch.Tensor:
-        probs = F.softmax(reward_logits.float(), dim=-1)
+        logits_f = reward_logits.float()
+        if self.reward_mode == "categorical_3" and self.reward_logit_offset is not None:
+            offset = torch.tensor(self.reward_logit_offset, device=logits_f.device, dtype=logits_f.dtype)
+            logits_f = logits_f - offset
+        probs = F.softmax(logits_f, dim=-1)
         if self.reward_mode == "categorical_3":
             values = torch.tensor([-1.0, 0.0, 1.0], device=probs.device, dtype=probs.dtype)
             return (probs * values).sum(dim=-1)
@@ -230,6 +308,12 @@ class AtariWorldModel(nn.Module):
                     "cond_dim": self.cond_dim,
                     "reward_mode": self.reward_mode,
                     "name": self.name,
+                    "use_coord_conv": self.use_coord_conv,
+                    "use_bottleneck_attn": self.use_bottleneck_attn,
+                    "multiscale_reward_head": self.multiscale_reward_head,
+                    "reward_logit_offset": list(self.reward_logit_offset)
+                    if self.reward_logit_offset is not None
+                    else None,
                 },
                 "extra": extra or {},
             },

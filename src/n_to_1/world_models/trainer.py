@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from pathlib import Path
-from typing import Sequence
+from typing import Literal, Sequence
 
 import imageio.v2 as imageio
 import numpy as np
@@ -30,21 +30,44 @@ class WorldModelTrainer:
         done_loss_weight: float = 0.25,
         done_pos_weight: float = 10.0,
         reward_class_weights: tuple[float, float, float] = (2.5, 0.5, 2.5),
+        foreground_weight: float = 0.0,
+        smooth_l1_beta: float = 0.02,
+        bptt_chunk: int = 1,
         grad_clip: float = 1.0,
         total_steps: int | None = None,
         use_bf16: bool = True,
+        amp_mode: Literal["auto", "bf16", "fp16", "off"] = "auto",
         device: str | torch.device = "cpu",
     ) -> None:
         self.model = model.to(device)
         self.device = torch.device(device)
         self.motion_weight = motion_weight
+        self.foreground_weight = float(foreground_weight)
+        self.smooth_l1_beta = float(smooth_l1_beta)
+        self.bptt_chunk = max(1, int(bptt_chunk))
         self.static_clip = static_clip
         self.reward_loss_weight = reward_loss_weight
         self.done_loss_weight = done_loss_weight
         self.done_pos_weight = done_pos_weight
         self.reward_class_weights = tuple(float(w) for w in reward_class_weights)
         self.grad_clip = grad_clip
-        self.use_bf16 = use_bf16 and (self.device.type == "cuda")
+
+        if self.device.type != "cuda" or not use_bf16 or amp_mode == "off":
+            self.amp_dtype: torch.dtype | None = None
+            self.use_amp = False
+            self.scaler: torch.amp.GradScaler | None = None
+            self.amp_label = "fp32"
+        elif amp_mode == "bf16" or (amp_mode == "auto" and torch.cuda.is_bf16_supported()):
+            self.amp_dtype = torch.bfloat16
+            self.use_amp = True
+            self.scaler = None
+            self.amp_label = "bf16"
+        else:
+            self.amp_dtype = torch.float16
+            self.use_amp = True
+            self.scaler = torch.amp.GradScaler("cuda", enabled=True)
+            self.amp_label = "fp16+GradScaler"
+        self.use_bf16 = self.amp_dtype == torch.bfloat16
         # eps=1e-5 prevents AdamW from amplifying rare reward spikes when frame_loss is tiny
         self.optimizer = torch.optim.AdamW(self.model.parameters(), lr=lr, weight_decay=1e-4, eps=1e-5)
         self.scheduler = None
@@ -84,14 +107,21 @@ class WorldModelTrainer:
         B, K = actions.shape
         curr_s = s0.float() / 255.0 if s0.dtype == torch.uint8 else s0.float()
         gt_frames_f = target_frames.float() / 255.0 if target_frames.dtype == torch.uint8 else target_frames.float()
+        prev_gt_f = curr_s[:, -1:].clone()
 
         total_frame_loss = 0.0
         total_rew_loss = 0.0
         total_done_loss = 0.0
         total_loss_accum = torch.zeros((), device=self.device) if not do_backward else None
+        chunk_loss: torch.Tensor | None = None
+        chunk_size = max(1, int(self.bptt_chunk))
 
         pos_w = torch.tensor([self.done_pos_weight], device=self.device, dtype=torch.float32)
-        amp_ctx = torch.amp.autocast("cuda", dtype=torch.bfloat16) if use_amp else nullcontext()
+        amp_ctx = (
+            torch.amp.autocast("cuda", dtype=self.amp_dtype)
+            if (use_amp and self.amp_dtype is not None)
+            else nullcontext()
+        )
 
         for t in range(K):
             a_t = actions[:, t]
@@ -102,13 +132,21 @@ class WorldModelTrainer:
             with amp_ctx:
                 pred_f, rew_logits, done_logit = self.model(curr_s, a_t, clamp_output=False)
 
-                # Motion-weighted pixel loss + SimPLe clipping on static pixels
-                last_gt_in = curr_s[:, -1:]
-                motion = ((gt_f - last_gt_in).abs() > 0.02).float()
-                raw_err = F.smooth_l1_loss(pred_f.float(), gt_f.float(), beta=0.02, reduction="none")
-                clipped_static = torch.clamp(raw_err - self.static_clip, min=0.0)
-                pixel_err = motion * raw_err + (1.0 - motion) * clipped_static
-                weights = 1.0 + self.motion_weight * motion
+                # Motion + optional local-contrast sprite-weighted pixel loss
+                motion = ((gt_f - prev_gt_f).abs() > 0.015).float()
+                raw_err = F.smooth_l1_loss(pred_f.float(), gt_f.float(), beta=self.smooth_l1_beta, reduction="none")
+                if self.static_clip > 0.0:
+                    clipped_static = torch.clamp(raw_err - self.static_clip, min=0.0)
+                    pixel_err = motion * raw_err + (1.0 - motion) * clipped_static
+                else:
+                    pixel_err = raw_err
+
+                if self.foreground_weight > 0.0:
+                    local_contrast = (gt_f - F.avg_pool2d(gt_f, kernel_size=5, stride=1, padding=2)).abs()
+                    sprite_mask = (local_contrast > 0.03).float()
+                    weights = 1.0 + self.motion_weight * motion + self.foreground_weight * sprite_mask
+                else:
+                    weights = 1.0 + self.motion_weight * motion
                 step_frame_loss = (pixel_err * weights).mean()
 
                 step_rew_loss = self._reward_loss(rew_logits, gt_r)
@@ -120,8 +158,15 @@ class WorldModelTrainer:
                     + self.done_loss_weight * step_done_loss
                 ) / float(K)
 
+            is_chunk_end = ((t + 1) % chunk_size == 0) or (t + 1 == K)
             if do_backward:
-                step_loss.backward()
+                chunk_loss = step_loss if chunk_loss is None else (chunk_loss + step_loss)
+                if is_chunk_end:
+                    if self.scaler is not None:
+                        self.scaler.scale(chunk_loss).backward()
+                    else:
+                        chunk_loss.backward()
+                    chunk_loss = None
             else:
                 total_loss_accum = total_loss_accum + step_loss
 
@@ -130,8 +175,14 @@ class WorldModelTrainer:
             total_done_loss += float(step_done_loss.detach().item())
 
             if t + 1 < K:
-                pred_next_s = torch.cat([curr_s[:, 1:], pred_f.detach().clamp(0.0, 1.0)], dim=1)
-                gt_next_s = torch.cat([curr_s[:, 1:], gt_f], dim=1)
+                if do_backward and is_chunk_end:
+                    pred_next_frame = pred_f.detach().clamp(0.0, 1.0)
+                    curr_tail = curr_s[:, 1:].detach()
+                else:
+                    pred_next_frame = pred_f.clamp(0.0, 1.0)
+                    curr_tail = curr_s[:, 1:]
+                pred_next_s = torch.cat([curr_tail, pred_next_frame], dim=1)
+                gt_next_s = torch.cat([curr_tail, gt_f], dim=1)
                 if p_scheduled_sampling <= 0.0:
                     curr_s = gt_next_s
                 elif p_scheduled_sampling >= 1.0:
@@ -139,6 +190,7 @@ class WorldModelTrainer:
                 else:
                     use_pred = (torch.rand(B, 1, 1, 1, device=self.device) < p_scheduled_sampling).float()
                     curr_s = use_pred * pred_next_s + (1.0 - use_pred) * gt_next_s
+            prev_gt_f = gt_f
 
         mean_frame = total_frame_loss / float(K)
         mean_rew = total_rew_loss / float(K)
@@ -181,11 +233,18 @@ class WorldModelTrainer:
             done_t,
             p_scheduled_sampling=p_scheduled_sampling,
             do_backward=True,
-            use_amp=self.use_bf16,
+            use_amp=self.use_amp,
         )
-        if self.grad_clip > 0.0:
-            nn.utils.clip_grad_norm_(self.model.parameters(), self.grad_clip)
-        self.optimizer.step()
+        if self.scaler is not None:
+            if self.grad_clip > 0.0:
+                self.scaler.unscale_(self.optimizer)
+                nn.utils.clip_grad_norm_(self.model.parameters(), self.grad_clip)
+            self.scaler.step(self.optimizer)
+            self.scaler.update()
+        else:
+            if self.grad_clip > 0.0:
+                nn.utils.clip_grad_norm_(self.model.parameters(), self.grad_clip)
+            self.optimizer.step()
         if self.scheduler is not None:
             self.scheduler.step()
         self.steps += 1
@@ -207,11 +266,18 @@ class WorldModelTrainer:
         for _ in range(grad_steps):
             self.optimizer.zero_grad(set_to_none=True)
             _, last_metrics = self.compute_sequence_loss(
-                s, a, r, tgt, d, p_scheduled_sampling=0.0, do_backward=True, use_amp=self.use_bf16
+                s, a, r, tgt, d, p_scheduled_sampling=0.0, do_backward=True, use_amp=self.use_amp
             )
-            if self.grad_clip > 0.0:
-                nn.utils.clip_grad_norm_(self.model.parameters(), self.grad_clip)
-            self.optimizer.step()
+            if self.scaler is not None:
+                if self.grad_clip > 0.0:
+                    self.scaler.unscale_(self.optimizer)
+                    nn.utils.clip_grad_norm_(self.model.parameters(), self.grad_clip)
+                self.scaler.step(self.optimizer)
+                self.scaler.update()
+            else:
+                if self.grad_clip > 0.0:
+                    nn.utils.clip_grad_norm_(self.model.parameters(), self.grad_clip)
+                self.optimizer.step()
             self.steps += 1
         self.model.eval()
         return last_metrics

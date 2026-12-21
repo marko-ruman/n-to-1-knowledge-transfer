@@ -45,12 +45,35 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--base-channels", type=int, default=32)
+    parser.add_argument(
+        "--arch-version",
+        type=str,
+        default="v1",
+        choices=["v1", "v2"],
+        help="v1=baseline U-Net, v2=CoordConv + bottleneck self-attention + multi-scale reward head",
+    )
     parser.add_argument("--motion-weight", type=float, default=8.0)
+    parser.add_argument("--foreground-weight", type=float, default=0.0)
+    parser.add_argument("--static-clip", type=float, default=0.005)
+    parser.add_argument("--smooth-l1-beta", type=float, default=0.02)
+    parser.add_argument("--bptt-chunk", type=int, default=1)
     parser.add_argument(
         "--reward-class-weights",
         type=str,
         default="2.5,0.5,2.5",
         help="Comma-separated CE weights for {-1, 0, +1} in categorical_3 mode",
+    )
+    parser.add_argument(
+        "--calibrate-reward-logits",
+        action="store_true",
+        help="Apply exact Bayes logit offset -log(w) at inference for categorical_3 rewards",
+    )
+    parser.add_argument(
+        "--amp-mode",
+        type=str,
+        default="auto",
+        choices=["auto", "bf16", "fp16", "off"],
+        help="Mixed-precision mode (auto uses bf16 when supported, fp16+GradScaler on Turing GPUs)",
     )
     parser.add_argument(
         "--p-ss-max",
@@ -130,19 +153,39 @@ def main() -> None:
     if len(rw_parts) != 3:
         parser.error("--reward-class-weights must have exactly 3 comma-separated floats")
 
+    use_v2 = args.arch_version == "v2"
+    logit_offset = None
+    if args.calibrate_reward_logits and args.reward_mode == "categorical_3":
+        logit_offset = tuple(float(np.log(max(w, 1e-6))) for w in rw_parts)
+
     model = AtariWorldModel(
         num_actions=18,
         base_channels=args.base_channels,
         reward_mode=args.reward_mode,
         name=args.name,
+        use_coord_conv=use_v2,
+        use_bottleneck_attn=use_v2,
+        multiscale_reward_head=use_v2,
+        reward_logit_offset=logit_offset,
     )
     trainer = WorldModelTrainer(
         model=model,
         lr=args.lr,
         motion_weight=args.motion_weight,
+        foreground_weight=args.foreground_weight,
+        static_clip=args.static_clip,
+        smooth_l1_beta=args.smooth_l1_beta,
+        bptt_chunk=args.bptt_chunk,
         reward_class_weights=(rw_parts[0], rw_parts[1], rw_parts[2]),
         total_steps=args.total_steps,
+        amp_mode=args.amp_mode,
         device=args.device,
+    )
+    print(
+        f"World model {args.name}: arch={args.arch_version}, amp={trainer.amp_label}, "
+        f"motion_w={args.motion_weight}, fg_w={args.foreground_weight}, "
+        f"static_clip={args.static_clip}, beta={args.smooth_l1_beta}, "
+        f"bptt_chunk={args.bptt_chunk}, logit_offset={logit_offset}"
     )
 
     use_raw = args.reward_mode == "symlog_twohot"
