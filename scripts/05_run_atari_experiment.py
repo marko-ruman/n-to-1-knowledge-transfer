@@ -102,6 +102,9 @@ def run_atari_eval_episodes(
     rng: np.random.Generator,
     ep_logger: JSONLLogger | None = None,
     epsilon: float = 0.01,
+    eps_end: float | None = None,
+    eps_decay_steps: int = 1,
+    max_steps: int = 0,
     q0_agent: DoubleDQNAgent | None = None,
     q0_buffer: AtariReplayBuffer | None = None,
     h0_trainer: WorldModelTrainer | None = None,
@@ -127,6 +130,8 @@ def run_atari_eval_episodes(
     )
 
     for ep in range(n_episodes):
+        if max_steps > 0 and total_steps >= max_steps:
+            break
         obs, info = env.reset()
         done = False
         ep_raw = 0.0
@@ -159,7 +164,12 @@ def run_atari_eval_episodes(
                 q0_hits += 1
 
             q_net = candidates[chosen_idx].q_fn
-            if rng.random() < epsilon:
+            if eps_end is not None:
+                frac = min(1.0, float(total_steps) / float(max(eps_decay_steps, 1)))
+                cur_eps = float(epsilon) + frac * (float(eps_end) - float(epsilon))
+            else:
+                cur_eps = float(epsilon)
+            if rng.random() < cur_eps:
                 action = int(rng.integers(18))
             else:
                 with torch.no_grad():
@@ -182,8 +192,14 @@ def run_atari_eval_episodes(
                 q0_buffer.push(obs, action, float(rew), next_obs, done, raw_reward=raw_r, ep_start=ep_start)
                 if len(q0_buffer) >= 1000 and total_steps % 4 == 0:
                     q0_agent.update_step(q0_buffer, rng=rng)
-            if h0_trainer is not None and total_steps % 8 == 0 and len(recent) >= 4:
-                h0_trainer.update_online(recent[-4:], grad_steps=1)
+            if h0_trainer is not None and total_steps % 8 == 0:
+                if q0_buffer is not None and len(q0_buffer) >= 1000:
+                    h0_trainer.train_step_from_buffer(
+                        q0_buffer, batch_size=16, rollout_k=1, p_scheduled_sampling=0.0, rng=rng
+                    )
+                    h0_trainer.model.eval()
+                elif len(recent) >= 4:
+                    h0_trainer.update_online(recent[-4:], grad_steps=1)
 
             ep_raw += raw_r
             ep_clip += float(rew)
@@ -244,10 +260,17 @@ def main() -> None:
     parser.add_argument("--w-d", type=float, default=1.0)
     parser.add_argument("--beta", type=float, default=1.25)
     parser.add_argument("--select-every-k", type=int, default=1)
+    parser.add_argument("--bandit-window", type=int, default=50)
+    parser.add_argument("--bandit-c", type=float, default=1.0)
+    parser.add_argument("--fixed-index", type=int, default=0, help="Candidate index when --selector fixed")
     parser.add_argument("--decoupled", action="store_true")
     parser.add_argument("--no-scale-model-penalty", action="store_true")
     parser.add_argument("--online-h0", action="store_true", help="Learn H_0 online in Exp 3 instead of using pre-trained H_0")
     parser.add_argument("--episodes", type=int, default=30)
+    parser.add_argument("--max-steps", type=int, default=0, help="Stop launching new episodes once total_steps >= max_steps (0=unlimited)")
+    parser.add_argument("--exp3-eps-start", type=float, default=0.05)
+    parser.add_argument("--exp3-eps-end", type=float, default=0.05)
+    parser.add_argument("--exp3-eps-decay-steps", type=int, default=1)
     parser.add_argument("--switch-every", type=int, default=30)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--out-path", type=str, required=True)
@@ -290,8 +313,15 @@ def main() -> None:
         coupled=not args.decoupled,
         scale_model_penalty=not args.no_scale_model_penalty,
         select_every_k=args.select_every_k,
+        bandit_window=args.bandit_window,
+        bandit_c=args.bandit_c,
     )
-    sel = build_selector(args.selector, cfg, seed=args.seed)
+    if args.selector.lower() == "fixed":
+        sel = build_selector(
+            args.selector, cfg, seed=args.seed, fixed_index=args.fixed_index, label=f"fixed_{args.fixed_index}"
+        )
+    else:
+        sel = build_selector(args.selector, cfg, seed=args.seed)
 
     q0_agent = None
     q0_buffer = None
@@ -322,7 +352,7 @@ def main() -> None:
             candidates.append(CandidateSkill("Q_Overoptimistic", q_over, h_tgt))
 
         res = run_atari_eval_episodes(
-            env, candidates, sel, args.episodes, lambda ep, info: 0, rng, ep_logger=ep_logger
+            env, candidates, sel, args.episodes, lambda ep, info: 0, rng, ep_logger=ep_logger, max_steps=args.max_steps
         )
         env.close()
 
@@ -373,6 +403,7 @@ def main() -> None:
             lambda ep, info: int(info["active_task_idx"]),
             rng,
             ep_logger=ep_logger,
+            max_steps=args.max_steps,
         )
         env.close()
 
@@ -410,7 +441,10 @@ def main() -> None:
             lambda ep, info: 1,
             rng,
             ep_logger=ep_logger,
-            epsilon=0.05,
+            epsilon=args.exp3_eps_start,
+            eps_end=args.exp3_eps_end,
+            eps_decay_steps=args.exp3_eps_decay_steps,
+            max_steps=args.max_steps,
             q0_agent=q0_agent,
             q0_buffer=q0_buffer,
             h0_trainer=h0_trainer,

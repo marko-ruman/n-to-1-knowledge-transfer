@@ -158,6 +158,32 @@ def _analyze_experiments(runs_dir: Path, out_dir: Path) -> tuple[list[dict[str, 
     """Aggregate Atari experiment JSON + streaming episode JSONL logs."""
     grouped: dict[tuple[str, str, int, bool], list[dict[str, Any]]] = defaultdict(list)
 
+    # Helper to keep exp4 fractions, exp3 envs/onlineH0, SW-UCB windows, and fixed arms distinct
+    def _atari_group_key(args: dict[str, Any], stem: str) -> tuple[str, str, int, bool]:
+        exp = str(args.get("experiment", "unknown"))
+        sel = str(args.get("selector", "unknown"))
+        if stem.startswith("exp4_frac"):
+            parts = stem.split("_")
+            if len(parts) >= 2:
+                exp = f"{parts[0]}_{parts[1]}"
+        elif exp == "exp3":
+            env_raw = str(args.get("target_env", "PongNoFrameskip-v4")).replace("NoFrameskip-v4", "").lower()
+            exp = f"exp3_{env_raw}_onlineH0" if args.get("online_h0", False) else f"exp3_{env_raw}"
+
+        if sel.lower() == "sliding_bandit":
+            bw = int(args.get("bandit_window", 50))
+            if bw != 50:
+                sel = f"sliding_bandit_W{bw}"
+        elif sel.lower() == "fixed":
+            sel = f"fixed_{int(args.get('fixed_index', 0))}"
+
+        return (
+            exp,
+            sel,
+            int(args.get("horizon_L", 20)),
+            bool(args.get("decoupled", False)),
+        )
+
     # First index completed JSON files
     seen_stems: set[Path] = set()
     for p in sorted(runs_dir.rglob("*.json")):
@@ -175,12 +201,7 @@ def _analyze_experiments(runs_dir: Path, out_dir: Path) -> tuple[list[dict[str, 
         ep_records = load_jsonl(ep_jsonl)
         seen_stems.add(p.parent / p.stem)
 
-        key = (
-            str(args.get("experiment", "unknown")),
-            str(args.get("selector", "unknown")),
-            int(args.get("horizon_L", 20)),
-            bool(args.get("decoupled", False)),
-        )
+        key = _atari_group_key(args, p.stem)
         grouped[key].append(
             {
                 "path": str(p.relative_to(runs_dir)),
@@ -203,12 +224,7 @@ def _analyze_experiments(runs_dir: Path, out_dir: Path) -> tuple[list[dict[str, 
         ep_records = load_jsonl(ep_p)
         if not ep_records:
             continue
-        key = (
-            str(args.get("experiment", "unknown")),
-            str(args.get("selector", "unknown")),
-            int(args.get("horizon_L", 20)),
-            bool(args.get("decoupled", False)),
-        )
+        key = _atari_group_key(args, stem)
         grouped[key].append(
             {
                 "path": str(ep_p.relative_to(runs_dir)),

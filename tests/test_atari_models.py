@@ -328,3 +328,103 @@ def test_world_model_v2_features_calibration_and_v1_compat(tmp_path) -> None:
     gif_path = tmp_path / "diag_v2.gif"
     trainer.save_rollout_gif(s0, act, tgt, gif_path)
     assert gif_path.exists()
+
+
+def test_gate4_runner_features_and_analyzer_grouping() -> None:
+    import importlib.util
+    import json
+    from pathlib import Path
+    import tempfile
+
+    # 1) Load runner module and test max_steps, eps annealing, fixed selector, SW-UCB window, and online_h0 replay step
+    runner_path = Path(__file__).resolve().parents[1] / "scripts" / "05_run_atari_experiment.py"
+    spec = importlib.util.spec_from_file_location("run_atari_exp_g4", runner_path)
+    assert spec is not None and spec.loader is not None
+    runner = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(runner)
+
+    class _DummyEnv:
+        def __init__(self) -> None:
+            self.t = 0
+
+        def reset(self):
+            self.t = 0
+            return np.zeros((4, 84, 84), dtype=np.uint8), {"active_task_idx": 1}
+
+        def step(self, action: int):
+            self.t += 1
+            obs = np.full((4, 84, 84), self.t % 200, dtype=np.uint8)
+            done = self.t >= 5
+            return obs, 1.0, done, False, {"raw_reward": 2.0}
+
+    q0 = NatureQNetwork(4, 18).eval()
+    q1 = NatureQNetwork(4, 18).eval()
+    wm = AtariWorldModel(num_actions=18, base_channels=16, cond_dim=64).eval()
+    cands = [CandidateSkill("Q_Partial", q0, wm), CandidateSkill("Q_Scratch", q1, wm)]
+    cfg = SelectionConfig(horizon_L=2, batch_M=2, bandit_window=500, bandit_c=0.5)
+
+    # fixed_index=1 should select candidate 1 on every step after warmup (and stop at max_steps=10 -> 2 eps)
+    fixed_sel = build_selector("fixed", cfg, seed=0, fixed_index=1, label="fixed_1")
+    h0_trainer = WorldModelTrainer(wm, lr=1e-3, use_bf16=False, device="cpu")
+    q0_buf = AtariReplayBuffer(capacity=50)
+    res = runner.run_atari_eval_episodes(
+        _DummyEnv(),
+        cands,
+        fixed_sel,
+        n_episodes=20,
+        oracle_fn=lambda ep, info: 1,
+        rng=np.random.default_rng(0),
+        epsilon=0.15,
+        eps_end=0.02,
+        eps_decay_steps=10,
+        max_steps=10,
+        q0_buffer=q0_buf,
+        h0_trainer=h0_trainer,
+        q0_index=1,
+    )
+    assert len(res["raw_returns"]) == 2
+    assert res["raw_returns"] == [10.0, 10.0]
+    assert h0_trainer.steps >= 1
+    assert not wm.training  # restored to eval mode after online update
+
+    # Verify sliding_bandit receives custom bandit_window=500
+    sb = build_selector("sliding_bandit", cfg, seed=0)
+    assert sb._window.maxlen == 500
+
+    # 2) Verify 06_analyze_runs.py separates exp4_frac*, exp3 envs/onlineH0, SW-UCB windows, and fixed arms
+    ana_path = Path(__file__).resolve().parents[1] / "scripts" / "06_analyze_runs.py"
+    spec2 = importlib.util.spec_from_file_location("analyze_runs_g4", ana_path)
+    assert spec2 is not None and spec2.loader is not None
+    ana = importlib.util.module_from_spec(spec2)
+    spec2.loader.exec_module(ana)
+
+    fake_res = {"raw_returns": [1.0], "clip_returns": [1.0], "oracle_accs": [0.5]}
+    samples = [
+        ("exp1b_value_aware_lcb_s0.json", {"experiment": "exp1b", "selector": "value_aware_lcb", "horizon_L": 60, "decoupled": False}),
+        ("exp4_frac0.05_value_aware_lcb_s0.json", {"experiment": "exp1b", "selector": "value_aware_lcb", "horizon_L": 60, "decoupled": False}),
+        ("exp2a_sliding_bandit_s0.json", {"experiment": "exp2a", "selector": "sliding_bandit", "bandit_window": 50, "horizon_L": 60, "decoupled": False}),
+        ("exp2a_sliding_bandit_W500_s0.json", {"experiment": "exp2a", "selector": "sliding_bandit", "bandit_window": 500, "horizon_L": 60, "decoupled": False}),
+        ("exp3_pong_fixed0_s0.json", {"experiment": "exp3", "selector": "fixed", "fixed_index": 0, "target_env": "PongNoFrameskip-v4", "online_h0": False, "horizon_L": 60, "decoupled": False}),
+        ("exp3_pong_fixed1_s0.json", {"experiment": "exp3", "selector": "fixed", "fixed_index": 1, "target_env": "PongNoFrameskip-v4", "online_h0": False, "horizon_L": 60, "decoupled": False}),
+        ("exp3_pong_onlineH0_value_aware_lcb_s0.json", {"experiment": "exp3", "selector": "value_aware_lcb", "target_env": "PongNoFrameskip-v4", "online_h0": True, "horizon_L": 60, "decoupled": False}),
+        ("exp3_breakout_value_aware_lcb_s0.json", {"experiment": "exp3", "selector": "value_aware_lcb", "target_env": "BreakoutNoFrameskip-v4", "online_h0": False, "horizon_L": 60, "decoupled": False}),
+    ]
+    with tempfile.TemporaryDirectory() as td:
+        runs_dir = Path(td) / "runs"
+        out_dir = Path(td) / "out"
+        runs_dir.mkdir()
+        out_dir.mkdir()
+        for fname, args in samples:
+            (runs_dir / fname).write_text(json.dumps({"args": args, "results": fake_res}), encoding="utf-8")
+        rows, _ = ana._analyze_experiments(runs_dir, out_dir)
+        keys = {(r["experiment"], r["selector"]) for r in rows}
+        assert keys == {
+            ("exp1b", "value_aware_lcb"),
+            ("exp4_frac0.05", "value_aware_lcb"),
+            ("exp2a", "sliding_bandit"),
+            ("exp2a", "sliding_bandit_W500"),
+            ("exp3_pong", "fixed_0"),
+            ("exp3_pong", "fixed_1"),
+            ("exp3_pong_onlineH0", "value_aware_lcb"),
+            ("exp3_breakout", "value_aware_lcb"),
+        }

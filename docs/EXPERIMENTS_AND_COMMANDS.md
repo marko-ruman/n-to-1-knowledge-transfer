@@ -6,14 +6,32 @@ Central lab notebook and copy-paste command sheet for the N-to-1 Knowledge Trans
 
 ## 1. Current Verified Results Snapshot
 
-### Gate 1 — Source Policies & World Models (UTIA)
+### Gate 1 & Gate 3 — Source Policies & World Models (UTIA)
 - **Double-DQN Sources (`CleanRL + 3-step TD`, `full_action_space=True`, 18 actions):**
-  - `atari_sources/pong`: Best Raw **`20.20`**, Final Raw **`19.00`**, `q_partial.pt` at `+7.2`.
-  - `atari_sources/bowling`: Best Raw **`65.50`**, Final Raw `14.40` (`q_best.pt` used).
+  - `atari_sources/pong` (2M): Best Raw **`20.20`**, Final Raw `19.00`, `q_partial.pt` at `+7.2`.
+  - `atari_sources/bowling` (2M): Best Raw **`65.50`**, Final Raw `14.40` (`q_best.pt` used).
+  - `atari_sources/breakout` (3M + 50k `ε=0.35` explore replay): Best Raw **`146.70`**, Final Raw `112.00` (Clip `42.10`).
+  - `atari_sources/space_invaders` (3M + 50k `ε=0.35` explore replay): Best Raw **`1014.50`**, Final Raw `795.00` (Clip `43.90`).
+  - `atari_sources/star_gunner` (3M + 50k `ε=0.35` explore replay): Best Raw **`31590.00`**, Final Raw `21210.00` (Clip `93.60`).
   - `atari_sources/pong/q_bad_consistent.pt` (on-policy `NOOP` FQE + detached `q_pi` margin): `final_td_loss = 0.0123`, `mean_q_pi = -1.384`.
-- **SimPLe-Residual U-Net World Models (`clamp_output=False` during training, zero-init `frame_head`, `AdamW(eps=1e-5)`, `grad_clip=1.0`, cosine LR):**
-  - `atari_wms/pong`: Step-1 **`44.65 dB`** → Step-20 **`37.67 dB`** → Step-40 **`35.53 dB`**, Rew MAE **`0.0053`**.
-  - `atari_wms/bowling`: Step-1 **`47.96 dB`** → Step-20 **`42.22 dB`** → Step-40 **`39.25 dB`**, Rew MAE **`0.0014`**.
+- **World Models v1 (`reports/gate3/`):**
+  - `atari_wms/bowling` (`c=32`, 60k): Step-1 **`47.96 dB`** → Step-20 **`42.22 dB`** → Step-40 **`39.25 dB`**, Rew MAE **`0.0014`**.
+  - `atari_wms/pong` (`c=32`, 60k): Step-1 **`44.65 dB`** → Step-20 **`37.67 dB`** → Step-40 **`35.53 dB`**, Rew MAE **`0.0053`**.
+  - `atari_wms/breakout` (`c=48`, 80k): Step-1 **`47.64 dB`** → Step-20 `34.45 dB` → Step-40 `30.28 dB`, Rew MAE `0.0752` *(ball vanishes on wall bounce at step 10)*.
+  - `atari_wms/space_invaders` (`c=48`, 80k): Step-1 `38.19 dB` → Step-20 `33.48 dB` → Step-40 `32.68 dB`, Rew MAE `0.0631` *(thin lasers fade by step 10–20)*.
+  - `atari_wms/star_gunner` (`c=48`, 80k): Step-1 `36.53 dB` → Step-20 `31.21 dB` → Step-40 `30.51 dB`, Rew MAE `0.0618` *(UFO ghosting + bullet erasure)*.
+- **World Models v2 (IN PROGRESS on `kasuar` + `lachtan`):**
+  - CoordConv + 4-head bottleneck self-attention + post-decoder multi-scale reward/done head + Bayes logit calibration (`-log(w)`) + foreground/sprite contrast weighting (`fg_w=8.0, motion_w=20.0, static_clip=0.0, beta=0.005`) + chunked live BPTT (`bptt_chunk=4`) + auto `bf16` (Ampere+) / `fp16+GradScaler` (Turing `kasuar`).
+  - `kasuar`: `breakout_v2` & `space_invaders_v2`. `lachtan` GPU 0: `star_gunner_v2_a5000`.
+
+### Gate 2B — Extended Horizon Sweep & Fair Baselines (`exp1b`, 3 seeds each, `w_M=6.0`, `batch_M=8`)
+- `exp1b` `value_aware_lcb`: `L=1: 0.013`, `L=5: 0.090`, `L=10: 0.299`, `L=20: 0.769 (+12.12)`, `L=40: 0.886 (+13.27)`, **`L=60: 0.905 [0.889, 0.912] (+16.89)`**, `L=80: 0.881 (+17.62)`, `L=100: 0.886 (+18.38)`.
+- `exp1b` at `BEST_L=60`: `value_error: 0.122 (-19.71)`, `model_return: 0.000 (+8.29)`.
+- `exp1a` at `BEST_L=60`: `value_aware_lcb: 0.897 [0.871, 0.912] (+16.71)` vs `value_error: 0.252 (-16.87)` vs `model_return: 0.976 (+19.40)`.
+
+### Gate 4A Pilot (completed partial snapshot, `L=60`, `k=8`, `s0`)
+- `exp2b` (`Pong` UP↔DOWN swap, 20 eps): `model_only`, `value_error`, and `value_aware_lcb` all hit **`T0=0.997 (+19.2)` / `T1=0.994 (+18.5)`**; fixed global SW-UCB (`W=50`) hits `0.504 (-15.3)` / `0.498 (-16.2)` due to sparse Pong rewards.
+- `exp2a` (`P → SI → SG`, 30 eps): `model_only` `0.994` (`P=1.000, SI=0.998, SG=0.984`); `naive_td` `0.923`; `value_aware_lcb` (in progress `22/30`) leads `value_error` (`24/30`) on `SI` (`0.984 vs 0.902`) and `SG` (`0.974 vs 0.818`). `exp2a_hard` runs next on `lachtan` GPU 1.
 
 ### Gate 2 — Pong Exp 1A/1B & Horizon Sweep (54 / 54 complete, `w_M=6.0`, `batch_M=8`)
 | Exp | Selector | `L` | Seeds | Raw Return IQM [95% CI] | Accuracy IQM [95% CI] |
@@ -103,11 +121,12 @@ nvidia-smi   # pick free GPU IDs, e.g. GPUS="0" or GPUS="0 1"
 | **Gate 1 (FQE only)** | `scripts/04_train_bad_consistent.py` | On-policy `NOOP` `Q_Bad_Consistent` | `CUDA_VISIBLE_DEVICES=0 python scripts/04_train_bad_consistent.py --env-id PongNoFrameskip-v4 --replay runs/atari_sources/pong/replay.npz --out-path runs/atari_sources/pong/q_bad_consistent.pt` |
 | **Gate 2** | `scripts/utia_stage2_pong_exp1.sh` | Exp 1A/1B (3 seeds) + `L ∈ {1..60}` | `GPUS="0 1" bash scripts/utia_stage2_pong_exp1.sh` |
 | **Gate 2B** | `scripts/utia_stage2b_high_L.sh` | `L ∈ {80, 100}` (3 seeds) + auto `BEST_L` fair baselines | `GPUS="0 1" bash scripts/utia_stage2b_high_L.sh` |
-| **Gate 3** | `scripts/utia_stage3_all_sources.sh` | `SpaceInvaders`, `StarGunner`, `Breakout` DQNs + WMs | `GPUS="0 1" bash scripts/utia_stage3_all_sources.sh` |
+| **Gate 3** | `scripts/utia_stage3_all_sources.sh` | `SpaceInvaders`, `StarGunner`, `Breakout` DQNs + WMs (v1) | `GPUS="0 1" bash scripts/utia_stage3_all_sources.sh` |
+| **Gate 3 (WM v2)** | `scripts/utia_stage3_wm_v2.sh` | Upgraded v2 WMs into `*_v2` dirs (auto `bf16`/`fp16`) | `GPUS="0 1" bash scripts/utia_stage3_wm_v2.sh` |
 | **Gate 4A (Pilot)** | `scripts/utia_stage4a_pilot.sh` | 1-seed `exp2a`, `exp2a_hard` (Opt+Partial), `exp2b` (`UP↔DOWN`) at `L=60`, `k=8` | `GPUS="1" bash scripts/utia_stage4a_pilot.sh` |
-| **Gate 4** | `scripts/utia_stage4_full_sweeps.sh` | 5-seed Exp 2A, Exp 3 (Online `H_0`), Exp 4 | `GPUS="0 1" bash scripts/utia_stage4_full_sweeps.sh` |
+| **Gate 4 (Full)** | `scripts/utia_stage4_full_sweeps.sh` | 3-seed 2-cycle `exp2a`/`exp2a_hard`/`exp2b` (+ `W=500` SW-UCB), `exp3` (`Pong` + `onlineH0` + `Breakout`), `exp4` | `GPUS="0 1" USE_WM_V2=1 STAGES="exp2a exp2a_hard exp2b" bash scripts/utia_stage4_full_sweeps.sh` |
 
-> **Gate 4 horizon:** Already updated to `--horizon-L 60` (`BEST_L` from Gate 2B) across `exp2a`, `exp3`, and `exp4`.
+> **Gate 4 multi-server split:** Run `STAGES="exp2a exp2a_hard exp2b"` on `lachtan` and `STAGES="exp3 exp4"` on `kasuar` (set `USE_WM_V2=1` once v2 models win on GIF/`rew_mae`, and override `WM_SG=runs/atari_wms/star_gunner_v2_a5000/world_model.pt` if kept in that dir).
 
 ### Switching servers cleanly (shared NFS home)
 1. Stop old server first so two hosts don't overwrite the same files:
