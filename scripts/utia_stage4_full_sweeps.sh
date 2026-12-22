@@ -18,7 +18,7 @@ set -euo pipefail
 #   lachtan: GPUS="0 1" USE_WM_V2=1 STAGES="exp2a exp2a_hard exp2b" bash scripts/utia_stage4_full_sweeps.sh
 #   kasuar : GPUS="0 1" USE_WM_V2=1 STAGES="exp3 exp4" bash scripts/utia_stage4_full_sweeps.sh
 source .venv/bin/activate
-mkdir -p runs/atari_exps/gate4 runs/atari_wms/pong_fracs logs reports/gate4
+mkdir -p runs/atari_exps/gate4 runs/atari_exps/gate4_bandit_refresh runs/atari_wms/pong_fracs logs reports/gate4
 
 read -ra GPU_LIST <<< "${GPUS:-0 1}"
 gpu_for() { echo "${GPU_LIST[$(( $1 % ${#GPU_LIST[@]} ))]}"; }
@@ -27,6 +27,9 @@ SLOT_PIDS=()
 
 USE_WM_V2="${USE_WM_V2:-0}"
 STAGES="${STAGES:-all}"
+HARD_BATCH_M="${HARD_BATCH_M:-16}"
+EXP3_PONG_STEPS="${EXP3_PONG_STEPS:-450000}"
+EXP3_BREAKOUT_STEPS="${EXP3_BREAKOUT_STEPS:-250000}"
 
 WM_PONG="${WM_PONG:-runs/atari_wms/pong/world_model.pt}"
 WM_BOWLING="${WM_BOWLING:-runs/atari_wms/bowling/world_model.pt}"
@@ -49,7 +52,7 @@ should_run() {
   esac
 }
 
-echo "Gate 4 config: GPUS='${GPUS:-0 1}' USE_WM_V2=$USE_WM_V2 STAGES='$STAGES'"
+echo "Gate 4 config: GPUS='${GPUS:-0 1}' USE_WM_V2=$USE_WM_V2 STAGES='$STAGES' HARD_BATCH_M=$HARD_BATCH_M EXP3_PONG_STEPS=$EXP3_PONG_STEPS EXP3_BREAKOUT_STEPS=$EXP3_BREAKOUT_STEPS"
 echo "  WM_PONG=$WM_PONG | WM_SI=$WM_SI | WM_SG=$WM_SG | WM_BREAKOUT=$WM_BREAKOUT"
 
 wait_for_slot() {
@@ -80,6 +83,35 @@ drain_slots() {
     fi
   done
 }
+
+# 0) Gate 2 SW-UCB Consistency Refresh (exp1a & exp1b, W=50 & W=500, 3 seeds)
+if should_run exp1_bandit_refresh; then
+  for EXP in exp1a exp1b; do
+    for SEED in 0 1 2; do
+      for BW in 50 500; do
+        TAG="sliding_bandit"
+        [ "$BW" != "50" ] && TAG="sliding_bandit_W${BW}"
+        OUT="runs/atari_exps/gate4_bandit_refresh/${EXP}_${TAG}_L60_s${SEED}.json"
+        if [ -f "$OUT" ]; then continue; fi
+        wait_for_slot
+        GPU=$(gpu_for "$FREE_SLOT")
+        CUDA_VISIBLE_DEVICES=$GPU python scripts/05_run_atari_experiment.py \
+          --experiment "$EXP" --selector sliding_bandit --bandit-window "$BW" \
+          --horizon-L 60 --w-M 6.0 --batch-M 8 --select-every-k 4 --seed "$SEED" --episodes 20 \
+          --q-opt runs/atari_sources/pong/q_best.pt \
+          --q-partial runs/atari_sources/pong/q_partial.pt \
+          --q-other runs/atari_sources/bowling/q_best.pt \
+          --q-bad-cons runs/atari_sources/pong/q_bad_consistent.pt \
+          --h-target "$WM_PONG" \
+          --h-other "$WM_BOWLING" \
+          --out-path "$OUT" \
+          > "logs/g4_refresh_${EXP}_${TAG}_s${SEED}.log" 2>&1 &
+        SLOT_PIDS[$FREE_SLOT]=$!
+      done
+    done
+  done
+  drain_slots
+fi
 
 # 1) Exp 2A: Cross-game switching (2 full cycles: P -> SI -> SG -> P -> SI -> SG)
 if should_run exp2a; then
@@ -127,7 +159,7 @@ if should_run exp2a_hard; then
       wait_for_slot
       GPU=$(gpu_for "$FREE_SLOT")
       CUDA_VISIBLE_DEVICES=$GPU python scripts/05_run_atari_experiment.py \
-        --experiment exp2a_hard --selector "$SEL" --horizon-L 60 --w-M 6.0 --batch-M 8 --select-every-k 8 --seed "$SEED" \
+        --experiment exp2a_hard --selector "$SEL" --horizon-L 60 --w-M 6.0 --batch-M "$HARD_BATCH_M" --select-every-k 8 --seed "$SEED" \
         --episodes 60 --switch-every 10 \
         --switch-envs PongNoFrameskip-v4 SpaceInvadersNoFrameskip-v4 StarGunnerNoFrameskip-v4 \
         --switch-qs runs/atari_sources/pong/q_best.pt runs/atari_sources/space_invaders/q_best.pt runs/atari_sources/star_gunner/q_best.pt \
@@ -142,7 +174,7 @@ if should_run exp2a_hard; then
       wait_for_slot
       GPU=$(gpu_for "$FREE_SLOT")
       CUDA_VISIBLE_DEVICES=$GPU python scripts/05_run_atari_experiment.py \
-        --experiment exp2a_hard --selector sliding_bandit --bandit-window 500 --horizon-L 60 --w-M 6.0 --batch-M 8 --select-every-k 8 --seed "$SEED" \
+        --experiment exp2a_hard --selector sliding_bandit --bandit-window 500 --horizon-L 60 --w-M 6.0 --batch-M "$HARD_BATCH_M" --select-every-k 8 --seed "$SEED" \
         --episodes 60 --switch-every 10 \
         --switch-envs PongNoFrameskip-v4 SpaceInvadersNoFrameskip-v4 StarGunnerNoFrameskip-v4 \
         --switch-qs runs/atari_sources/pong/q_best.pt runs/atari_sources/space_invaders/q_best.pt runs/atari_sources/star_gunner/q_best.pt \
@@ -196,7 +228,7 @@ fi
 if should_run exp3; then
   EXP3_COMMON=(
     --experiment exp3 --horizon-L 60 --w-M 6.0 --batch-M 8 --select-every-k 16
-    --episodes 1000 --max-steps 250000
+    --episodes 1000
     --exp3-eps-start 0.15 --exp3-eps-end 0.02 --exp3-eps-decay-steps 100000
   )
   for SEED in 0 1 2; do
@@ -208,7 +240,7 @@ if should_run exp3; then
       wait_for_slot
       GPU=$(gpu_for "$FREE_SLOT")
       CUDA_VISIBLE_DEVICES=$GPU python scripts/05_run_atari_experiment.py \
-        "${EXP3_COMMON[@]}" --selector "$SEL" --fixed-index "$FIDX" --seed "$SEED" \
+        "${EXP3_COMMON[@]}" --max-steps "$EXP3_PONG_STEPS" --selector "$SEL" --fixed-index "$FIDX" --seed "$SEED" \
         --target-env PongNoFrameskip-v4 \
         --q-partial runs/atari_sources/pong/q_partial.pt \
         --h-target "$WM_PONG" \
@@ -224,7 +256,7 @@ if should_run exp3; then
       wait_for_slot
       GPU=$(gpu_for "$FREE_SLOT")
       CUDA_VISIBLE_DEVICES=$GPU python scripts/05_run_atari_experiment.py \
-        "${EXP3_COMMON[@]}" --selector "$SEL" --online-h0 --seed "$SEED" \
+        "${EXP3_COMMON[@]}" --max-steps "$EXP3_PONG_STEPS" --selector "$SEL" --online-h0 --seed "$SEED" \
         --target-env PongNoFrameskip-v4 \
         --q-partial runs/atari_sources/pong/q_partial.pt \
         --h-target "$WM_PONG" \
@@ -241,7 +273,7 @@ if should_run exp3; then
       wait_for_slot
       GPU=$(gpu_for "$FREE_SLOT")
       CUDA_VISIBLE_DEVICES=$GPU python scripts/05_run_atari_experiment.py \
-        "${EXP3_COMMON[@]}" --selector "$SEL" --fixed-index "$FIDX" --seed "$SEED" \
+        "${EXP3_COMMON[@]}" --max-steps "$EXP3_BREAKOUT_STEPS" --selector "$SEL" --fixed-index "$FIDX" --seed "$SEED" \
         --target-env BreakoutNoFrameskip-v4 \
         --q-partial runs/atari_sources/breakout/q_partial.pt \
         --h-target "$WM_BREAKOUT" \
