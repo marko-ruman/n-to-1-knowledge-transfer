@@ -202,9 +202,17 @@ scp -r ruman@panda.utia.cas.cz:~/N-to-1/reports/gate4  c:\Users\marko\PycharmPro
 
 ---
 
-## 5. PhD Defense Objection-to-Evidence Map (Paper F)
+## 5. PhD Defense Objection-to-Evidence Map (All 4 Reviewers)
 
-Maps every Paper F objection from **doc. Ondřej Straka**, **Assoc. Prof. Petr Novotný**, and **doc. Tomáš Pevný** directly to code, experiments, and results.
+### 4-Reviewer Scoreboard
+| Reviewer | Verdict (as written) | Core Focus |
+|---|---|---|
+| **Prof. Juan A. Rodríguez-Aguilar** (IIIA-CSIC, Barcelona; EurAI Fellow) | **Strong YES** — recommends defense & Ph.D. | High-level praise of dual mastery (Bayesian + Deep RL) & honest limitation framing; expect big-picture synthesis questions (how Part I & II fit in one agent, resource-constraint framing, future multi-agent direction). |
+| **doc. Ing. Ondřej Straka, Ph.D.** (ZČU Plzeň) | **YES** — recommends defense | Constructive technical questions on Paper B (time-invariance verification), Paper C/D (dynamic-weight baselines, non-MR data, Taylor accuracy), Paper E (Q-loss as regularizer), Paper F (#9 `Q^{π_Q}` vs. `Q*`, #10 degraded WMs & scaling `N`). |
+| **Assoc. Prof. Petr Novotný** (MU Brno) | **Leans NO** *(defers final vote to defense discussion)* | Hates overselling; wants multi-seed rigor (`≥5 seeds`, `rliable` CIs), hyperparameter justification, ablations, related-but-different task (`exp5` / Exp 6), MoE/CWM comparison on non-MR data, and **2018 MSc thesis vs. Papers C–D diff**. |
+| **doc. Ing. Tomáš Pevný, Ph.D.** (ČVUT Praha) | **NO** *(in present form — 2nd review after 1 yr)* | Wants (1) full prior-art positioning (Papers C–F), (2) established benchmarks (UCI/BSDS300, ALE modes/difficulties), and (3) real baselines + multi-seed (`BPR`, `SF+GPI`, `JSRL`, `Oracle`; `PCs/flows/AR`). |
+
+### Paper F Objection-to-Evidence Map (Active in This Repo)
 
 | Opponent & Objection | Evidence / Experiment | Script / Selector |
 |---|---|---|
@@ -218,7 +226,16 @@ Maps every Paper F objection from **doc. Ondřej Straka**, **Assoc. Prof. Petr N
 | **Pevný (missing baselines):** BPR [Rosman 2016], SF+GPI [Barreto 2017], JSRL [Uchendu 2023], Oracle | Implemented `bpr`, `jsrl`, `oracle` for **both** Atari & Exact-DP. **SF+GPI excluded on Atari** due to incompatible assumptions (see defense note below); tested in controlled tabular Exp 6. | `criteria.py` (`bpr`, `jsrl`), `01_verify_tabular.py` (`TabularSFGPI`), `utia_stage5_defense_extras.sh` (`bpr`, `jsrl`) |
 | **Novotný (overselling):** `"99% reduction"` reflects optimal $Q$ in library | Acknowledge explicitly: `exp1a`/`exp2a` measure *skill identification*, while genuine *transfer speedup & overtaking* are measured in `exp3` (`Pong 800k`, `Breakout 500k` w/ multi-step `onlineH0` & `q0_eval`) and `exp5`. | `utia_stage4_exp3_overtake.sh`, `utia_stage5_defense_extras.sh` (`exp5`) |
 
-> **Scope note:** The above fully addresses **Paper F**. Prepare separate defense slides/answers for **Papers A–B** (deliberation cost / BSc overlap), **Papers C–D** (Mixture Ratio vs. MoE/flows/PCs / MSc overlap), and **Paper E** (RL-CycleGAN [Rao 2020], Zhang 2021, RetinaGAN, PAD, ILA, SCMA, rotation layer, $\lambda_Q=0$).
+### Non-Paper-F Defense Action Checklist (Papers A–E & Synthesis)
+- **Prof. Rodríguez-Aguilar (synthesis prep — 1 slide):**
+  - Concrete 30-second pipeline showing how **Part I** (recursive Mixture Ratio as small-data online model) feeds **Part II** (N-to-1 value-aware skill selector) in one agent.
+  - Exact resource-constraint table (switching/cognitive cost in A–B, single-pass online data/memory in C–D, target-task samples/compute in E–F) — explicitly *without* overselling them as a single unified algorithm.
+  - Future direction: non-stationary / multi-agent / social settings (connects naturally to IIIA-CSIC).
+- **Papers A–B (scope & Paper B Q1):** Frame calmly as bounded-scope MDP formulation / early PhD context (note Novotný recommends evaluating core contribution on C–F). Answer Straka's Paper B question honestly on whether proposer stationarity / transition accuracy was directly validated.
+- **Papers C–D (Mixture Ratios — separate repo, CPU-only):** Full agent handoff brief saved in `docs/MIXTURE_RATIO_AGENT_BRIEF.md` (covers non-MR data, `MoE` / `GMAR` / `AR` / `PC` baselines, Taylor-vs-MC accuracy, $|c|, |O|$ scaling, and real-world/UCI benchmarks). **Bring 2018 MSc thesis PDF + 1-slide diff table (`MSc 2018 → ICCAIRO 2019 (D) → IJACSP 2021 (C)`)** per Novotný #3 & Q1!
+- **Paper E (1-to-1 RL-CycleGAN — honesty & prior-art slides; defer GPU reruns unless time remains):**
+  - Literature matrix covering **Gamrian & Goldberg (2019)**, **RL-CycleGAN (Rao 2020)**, **RetinaGAN (Ho 2021)**, **Zhang et al. (2021)**, **PAD (2021)**, **ILA (2022)**, and **SCMA (2025)**.
+  - Direct, non-defensive answers to **Novotný Q2** (L1 vs. L2 norm discrepancy), **Q3** (random target buffer vs. expert source buffer mismatch), **Q4** (`D_Φ` has no proven bound yet — heuristic regularizer), **Q5** (exact target-game selection budget), **`λ_Q = 0`** on Rotated Pong (reduces to dynamics cycle-consistency), and the **`rotation` layer** inductive bias.
 
 ### Exact-DP Verification Results Snapshot (20 Seeds, `L = 20`)
 Full report: `runs/tier1_verification/tier1_report.md` | Plots: `runs/tier1_verification/exp5_scalability_N.png`, `runs/tier1_verification/exp6_cross_task_transfer.png`.
