@@ -198,7 +198,7 @@ def _analyze_experiments(runs_dir: Path, out_dir: Path) -> tuple[list[dict[str, 
         args = payload["args"]
         res = payload["results"]
         ep_jsonl = p.parent / f"{p.stem}_episodes.jsonl"
-        ep_records = load_jsonl(ep_jsonl)
+        ep_records = [r for r in load_jsonl(ep_jsonl) if "raw_return" in r]
         seen_stems.add(p.parent / p.stem)
 
         key = _atari_group_key(args, p.stem)
@@ -221,7 +221,7 @@ def _analyze_experiments(runs_dir: Path, out_dir: Path) -> tuple[list[dict[str, 
         if not meta_p.exists():
             continue
         args = json.loads(meta_p.read_text(encoding="utf-8")).get("args", {})
-        ep_records = load_jsonl(ep_p)
+        ep_records = [r for r in load_jsonl(ep_p) if "raw_return" in r]
         if not ep_records:
             continue
         key = _atari_group_key(args, stem)

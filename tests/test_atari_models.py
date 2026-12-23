@@ -381,9 +381,13 @@ def test_gate4_runner_features_and_analyzer_grouping() -> None:
         q0_buffer=q0_buf,
         h0_trainer=h0_trainer,
         q0_index=1,
+        q0_train_freq=2,
+        h0_update_every=2,
+        h0_multistep=True,
     )
     assert len(res["raw_returns"]) == 2
     assert res["raw_returns"] == [10.0, 10.0]
+    assert "q0_eval_history" in res
     assert h0_trainer.steps >= 1
     assert not wm.training  # restored to eval mode after online update
 
@@ -416,6 +420,14 @@ def test_gate4_runner_features_and_analyzer_grouping() -> None:
         out_dir.mkdir()
         for fname, args in samples:
             (runs_dir / fname).write_text(json.dumps({"args": args, "results": fake_res}), encoding="utf-8")
+        # Add an in-progress run whose _episodes.jsonl mixes q0_eval and episode rows
+        inprog_meta = {"experiment": "exp3", "selector": "value_aware_lcb", "target_env": "PongNoFrameskip-v4", "online_h0": True, "horizon_L": 60, "decoupled": False}
+        (runs_dir / "exp3_pong_onlineH0_value_aware_lcb_s1_meta.json").write_text(json.dumps({"args": inprog_meta}), encoding="utf-8")
+        (runs_dir / "exp3_pong_onlineH0_value_aware_lcb_s1_episodes.jsonl").write_text(
+            json.dumps({"type": "q0_eval", "step": 25000, "q0_eval_raw": -10.0, "q0_eval_clip": -10.0}) + "\n"
+            + json.dumps({"episode": 1, "raw_return": 2.0, "clip_return": 2.0, "oracle_acc": 0.6}) + "\n",
+            encoding="utf-8",
+        )
         rows, _ = ana._analyze_experiments(runs_dir, out_dir)
         keys = {(r["experiment"], r["selector"]) for r in rows}
         assert keys == {

@@ -109,13 +109,22 @@ def run_atari_eval_episodes(
     q0_buffer: AtariReplayBuffer | None = None,
     h0_trainer: WorldModelTrainer | None = None,
     q0_index: int | None = None,
+    q0_train_freq: int = 4,
+    q0_eval_every: int = 0,
+    q0_eval_env_id: str = "",
+    h0_update_every: int = 16,
+    h0_multistep: bool = False,
 ) -> dict:
     recent: list[Transition] = []
     raw_returns = []
     clip_returns = []
     oracle_accs = []
     q0_fracs = []
+    q0_eval_history: list[dict[str, float]] = []
     total_steps = 0
+    next_q0_eval = int(q0_eval_every) if q0_eval_every > 0 else 0
+    h0_every = max(1, int(h0_update_every)) if h0_multistep else 8
+    q0_every = max(1, int(q0_train_freq))
 
     diag_fields = (
         "q_val",
@@ -190,16 +199,32 @@ def run_atari_eval_episodes(
 
             if q0_agent is not None and q0_buffer is not None:
                 q0_buffer.push(obs, action, float(rew), next_obs, done, raw_reward=raw_r, ep_start=ep_start)
-                if len(q0_buffer) >= 1000 and total_steps % 4 == 0:
+                if len(q0_buffer) >= 1000 and total_steps % q0_every == 0:
                     q0_agent.update_step(q0_buffer, rng=rng)
-            if h0_trainer is not None and total_steps % 8 == 0:
-                if q0_buffer is not None and len(q0_buffer) >= 1000:
-                    h0_trainer.train_step_from_buffer(
-                        q0_buffer, batch_size=16, rollout_k=1, p_scheduled_sampling=0.0, rng=rng
-                    )
-                    h0_trainer.model.eval()
-                elif len(recent) >= 4:
-                    h0_trainer.update_online(recent[-4:], grad_steps=1)
+            if h0_trainer is not None and total_steps % h0_every == 0:
+                if h0_multistep:
+                    prog = float(total_steps) / float(max(max_steps if max_steps > 0 else 500_000, 1))
+                    if prog < 0.20:
+                        k_roll, p_ss = 1, 0.0
+                    elif prog < 0.50:
+                        k_roll, p_ss = 4, 0.30
+                    else:
+                        k_roll, p_ss = 8, 0.60
+                    if q0_buffer is not None and len(q0_buffer) >= max(1000, k_roll + 5):
+                        h0_trainer.train_step_from_buffer(
+                            q0_buffer, batch_size=16, rollout_k=k_roll, p_scheduled_sampling=p_ss, rng=rng
+                        )
+                        h0_trainer.model.eval()
+                    elif len(recent) >= 4:
+                        h0_trainer.update_online(recent[-4:], grad_steps=1)
+                else:
+                    if q0_buffer is not None and len(q0_buffer) >= 1000:
+                        h0_trainer.train_step_from_buffer(
+                            q0_buffer, batch_size=16, rollout_k=1, p_scheduled_sampling=0.0, rng=rng
+                        )
+                        h0_trainer.model.eval()
+                    elif len(recent) >= 4:
+                        h0_trainer.update_online(recent[-4:], grad_steps=1)
 
             ep_raw += raw_r
             ep_clip += float(rew)
@@ -207,6 +232,46 @@ def run_atari_eval_episodes(
             ep_start = False
             ep_steps += 1
             total_steps += 1
+
+            if (
+                next_q0_eval > 0
+                and q0_agent is not None
+                and q0_eval_env_id
+                and total_steps >= next_q0_eval
+            ):
+                eval_env = make_atari_env(
+                    q0_eval_env_id,
+                    seed=1000 + next_q0_eval,
+                    clip_rewards=True,
+                    episodic_life=False,
+                    full_action_space=True,
+                )
+                q0_agent.online_net.eval()
+                eval_raws: list[float] = []
+                eval_clips: list[float] = []
+                for _ in range(5):
+                    e_obs, _ = eval_env.reset()
+                    e_done = False
+                    er_raw = 0.0
+                    er_clip = 0.0
+                    while not e_done:
+                        e_a = q0_agent.online_net.act(e_obs, epsilon=0.01)
+                        e_obs, e_r, e_term, e_trunc, e_info = eval_env.step(e_a)
+                        e_done = bool(e_term or e_trunc)
+                        er_clip += float(e_r)
+                        er_raw += float(e_info.get("raw_reward", e_r))
+                    eval_raws.append(er_raw)
+                    eval_clips.append(er_clip)
+                eval_env.close()
+                rec_eval = {
+                    "step": int(total_steps),
+                    "q0_eval_raw": float(np.mean(eval_raws)),
+                    "q0_eval_clip": float(np.mean(eval_clips)),
+                }
+                q0_eval_history.append(rec_eval)
+                if ep_logger is not None:
+                    ep_logger.log({"type": "q0_eval", **rec_eval})
+                next_q0_eval += int(q0_eval_every)
 
         acc = hits / max(ep_steps, 1)
         q0_f = q0_hits / max(ep_steps, 1)
@@ -240,6 +305,7 @@ def run_atari_eval_episodes(
         "clip_returns": clip_returns,
         "oracle_accs": oracle_accs,
         "q0_fracs": q0_fracs,
+        "q0_eval_history": q0_eval_history,
     }
 
 
@@ -271,6 +337,12 @@ def main() -> None:
     parser.add_argument("--exp3-eps-start", type=float, default=0.05)
     parser.add_argument("--exp3-eps-end", type=float, default=0.05)
     parser.add_argument("--exp3-eps-decay-steps", type=int, default=1)
+    parser.add_argument("--q0-buffer-capacity", type=int, default=200_000)
+    parser.add_argument("--q0-train-freq", type=int, default=4)
+    parser.add_argument("--q0-lr", type=float, default=1e-4)
+    parser.add_argument("--q0-eval-every", type=int, default=0)
+    parser.add_argument("--h0-multistep", action="store_true", help="Enable multi-step curriculum + AMP + cosine LR for online H_0 in Exp 3")
+    parser.add_argument("--h0-update-every", type=int, default=16)
     parser.add_argument("--switch-every", type=int, default=30)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--out-path", type=str, required=True)
@@ -413,18 +485,28 @@ def main() -> None:
         q_part = _load_q(args.q_partial, args.device)
         q0_agent = DoubleDQNAgent(
             num_actions=18,
-            lr=1e-4,
+            lr=args.q0_lr,
             target_update_freq=250,
             n_step=3,
             loss_type="mse",
             adam_eps=1e-8,
             device=args.device,
         )
-        q0_buffer = AtariReplayBuffer(capacity=200_000)
+        q0_buffer = AtariReplayBuffer(capacity=args.q0_buffer_capacity)
 
         if args.online_h0:
-            h0 = AtariWorldModel(num_actions=18, name="H0_online").to(args.device)
-            h0_trainer = WorldModelTrainer(h0, device=args.device)
+            h0 = AtariWorldModel(num_actions=18, base_channels=32, name="H0_online").to(args.device)
+            if args.h0_multistep:
+                h0_total_steps = max(10_000, (args.max_steps or 500_000) // max(1, args.h0_update_every))
+                h0_trainer = WorldModelTrainer(
+                    h0,
+                    total_steps=h0_total_steps,
+                    amp_mode="auto",
+                    reward_class_weights=(1.5, 0.8, 1.5),
+                    device=args.device,
+                )
+            else:
+                h0_trainer = WorldModelTrainer(h0, device=args.device)
         else:
             h0 = h_tgt
 
@@ -449,6 +531,11 @@ def main() -> None:
             q0_buffer=q0_buffer,
             h0_trainer=h0_trainer,
             q0_index=q0_index,
+            q0_train_freq=args.q0_train_freq,
+            q0_eval_every=args.q0_eval_every,
+            q0_eval_env_id=args.target_env,
+            h0_update_every=args.h0_update_every,
+            h0_multistep=args.h0_multistep,
         )
         env.close()
 
