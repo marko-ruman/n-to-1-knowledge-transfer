@@ -42,6 +42,14 @@ class SelectionConfig:
     truncation_corrected_value_error: bool = False
     bandit_window: int = 50
     bandit_c: float = 1.0
+    top_k_filter: int = 2
+    filter_eps_tol: float | None = None
+    bpr_sigma: float = 1.0
+    bpr_min_belief: float = 0.02
+    jsrl_init_horizon: int = 200
+    jsrl_horizon_step: int = 25
+    jsrl_eval_episodes: int = 10
+    jsrl_tol: float = 0.05
     use_bf16: bool = False
 
     def __post_init__(self) -> None:

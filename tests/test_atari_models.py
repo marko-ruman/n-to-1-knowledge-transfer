@@ -440,3 +440,41 @@ def test_gate4_runner_features_and_analyzer_grouping() -> None:
             ("exp3_pong_onlineH0", "value_aware_lcb"),
             ("exp3_breakout", "value_aware_lcb"),
         }
+
+
+def test_ale_mode_difficulty_and_exp5_grouping() -> None:
+    import importlib.util
+    import json
+    import tempfile
+    from pathlib import Path
+
+    env = make_atari_env("PongNoFrameskip-v4", seed=0, full_action_space=True, mode=0, difficulty=2)
+    obs, _ = env.reset()
+    assert obs.shape == (4, 84, 84)
+    env.close()
+
+    ana_path = Path(__file__).resolve().parents[1] / "scripts" / "06_analyze_runs.py"
+    spec = importlib.util.spec_from_file_location("analyze_runs_g5", ana_path)
+    assert spec is not None and spec.loader is not None
+    ana = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ana)
+
+    fake_res = {"raw_returns": [1.0], "clip_returns": [1.0], "oracle_accs": [0.5]}
+    with tempfile.TemporaryDirectory() as td:
+        runs_dir = Path(td) / "runs"
+        out_dir = Path(td) / "out"
+        runs_dir.mkdir()
+        out_dir.mkdir()
+        (runs_dir / "exp5_zs.json").write_text(
+            json.dumps({"args": {"experiment": "exp5", "selector": "two_stage_lcb", "target_env": "PongNoFrameskip-v4", "env_mode": 0, "env_difficulty": 2, "exp5_with_scratch": False, "horizon_L": 60}, "results": fake_res}),
+            encoding="utf-8",
+        )
+        (runs_dir / "exp5_boot.json").write_text(
+            json.dumps({"args": {"experiment": "exp5", "selector": "value_aware_lcb", "target_env": "PongNoFrameskip-v4", "env_mode": 0, "env_difficulty": 2, "exp5_with_scratch": True, "horizon_L": 60}, "results": fake_res}),
+            encoding="utf-8",
+        )
+        rows, _ = ana._analyze_experiments(runs_dir, out_dir)
+        assert {(r["experiment"], r["selector"]) for r in rows} == {
+            ("exp5_pong_m0_d2", "two_stage_lcb"),
+            ("exp5_pong_m0_d2_scratch", "value_aware_lcb"),
+        }

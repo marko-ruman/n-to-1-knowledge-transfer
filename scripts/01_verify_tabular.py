@@ -4,8 +4,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import time
 from pathlib import Path
 
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 import numpy as np
 
 from n_to_1.envs.tabular_mdp import GridworldSpec, StochasticGridworldMDP, SwitchingTabularEnv
@@ -34,10 +39,59 @@ SELECTORS_STANDARD = [
     "naive_td",
     "model_only",
     "sliding_bandit",
+    "bpr",
     "value_error",
     "model_return",
     "value_aware_lcb",
+    "two_stage_lcb",
 ]
+
+
+class TabularSFGPI:
+    """Exact Successor Features + Generalized Policy Improvement (Barreto et al., 2017).
+
+    Assumes identical transition dynamics across tasks (r = phi(s')^T w with one-hot phi).
+    """
+
+    def __init__(
+        self,
+        source_mdps: list[StochasticGridworldMDP],
+        source_qs: list[np.ndarray],
+        gamma: float = 0.95,
+        ridge_lam: float = 0.5,
+    ) -> None:
+        self.S = source_mdps[0].num_states
+        self.A = source_mdps[0].num_actions
+        self.gamma = float(gamma)
+        self.ridge_lam = float(ridge_lam)
+        self.counts = np.zeros(self.S, dtype=np.float64)
+        self.sum_r = np.zeros(self.S, dtype=np.float64)
+
+        eye_s = np.eye(self.S, dtype=np.float64)
+        self.psi_list: list[np.ndarray] = []
+        for src_mdp, q_src in zip(source_mdps, source_qs):
+            alive = (~src_mdp.done_mask).astype(np.float64)
+            pi = np.argmax(q_src, axis=1)
+            p_pi = src_mdp.P[np.arange(self.S), pi]  # [S, S]
+            # Terminal rows have zero future successor features
+            p_pi_masked = p_pi * alive[:, None]
+            phi_pi = p_pi_masked @ eye_s
+            v_psi = np.linalg.solve(eye_s - self.gamma * p_pi_masked, phi_pi)  # [S, S]
+            psi_sa = np.einsum("san,nm->sam", src_mdp.P, eye_s + self.gamma * (alive[:, None] * v_psi))
+            psi_sa[src_mdp.done_mask] = 0.0
+            self.psi_list.append(psi_sa)
+        self.psi_stack = np.stack(self.psi_list, axis=0)  # [K, S, A, S]
+
+    def update(self, next_state: int, reward: float) -> None:
+        ns = int(next_state)
+        self.counts[ns] += 1.0
+        self.sum_r[ns] += float(reward)
+
+    def q_gpi(self) -> np.ndarray:
+        w = self.sum_r / (self.counts + self.ridge_lam)
+        # [K, S, A]
+        q_all = np.einsum("ksam,m->ksa", self.psi_stack, w)
+        return np.max(q_all, axis=0)
 
 
 def _make_source_distractor_mdp(seed: int) -> StochasticGridworldMDP:
@@ -553,46 +607,442 @@ def run_exp4_sensitivity_heatmap(
     }
 
 
+def run_exp5_scalability(
+    out_dir: Path,
+    gamma: float = 0.95,
+    n_seeds: int = 20,
+    horizon_L: int = 20,
+) -> dict:
+    """Exp 5: Practical scalability across library sizes N in {4, 10, 20, 50} (Straka #10 / Novotny Q6)."""
+    lib_sizes = [4, 10, 20, 50]
+    methods = ["value_aware_lcb", "two_stage_lcb", "value_error", "bpr"]
+    out: dict[str, dict[str, list]] = {
+        m: {"acc": [], "acc_ci": [], "ret": [], "rollouts_per_dec": [], "ms_per_dec": []}
+        for m in methods
+    }
+
+    for N in lib_sizes:
+        per_m: dict[str, dict[str, list[float]]] = {
+            m: {"acc": [], "ret": [], "rpd": [], "ms": []} for m in methods
+        }
+        for seed in range(n_seeds):
+            mdp = StochasticGridworldMDP(GridworldSpec(max_steps=50), seed=seed)
+            h_exact = TabularWorldModel.from_mdp(mdp, mode="sample", seed=seed)
+            q_opt = mdp.make_optimal_q(gamma=gamma)
+            q_part = mdp.make_partial_q(gamma=gamma, episodes=18, seed=seed + 200)
+            q_bad = mdp.make_bad_consistent_q(gamma=gamma, margin=2.0)
+
+            candidates: list[CandidateSkill] = [
+                CandidateSkill("Q_Optimal", q_opt, h_exact),
+                CandidateSkill("Q_Partial", q_part, h_exact),
+                CandidateSkill("Q_Bad_Consistent", q_bad, h_exact),
+            ]
+            # Fill remaining N-3 slots with distinct-dynamics distractors
+            for d_i in range(N - 3):
+                perm = (
+                    (2, 3, 0, 1) if (d_i % 3 == 0) else ((1, 2, 3, 0) if (d_i % 3 == 1) else (3, 0, 1, 2))
+                )
+                d_spec = GridworldSpec(
+                    start_pos=(1, 1),
+                    goal_pos=(5, 5) if (d_i % 2 == 0) else (5, 1),
+                    hazard_pos=(1, 5),
+                    slip_prob=float(np.clip(0.10 + 0.05 * (d_i % 6), 0.05, 0.45)),
+                    action_perm=perm,
+                    max_steps=50,
+                )
+                d_mdp = StochasticGridworldMDP(spec=d_spec, seed=seed * 100 + d_i + 1000)
+                d_h = TabularWorldModel.from_mdp(d_mdp, mode="sample", seed=seed * 100 + d_i + 1000)
+                d_q = d_mdp.make_optimal_q(gamma=gamma)
+                candidates.append(CandidateSkill(f"Q_Dist{d_i}", d_q, d_h))
+
+            for m in methods:
+                cfg = SelectionConfig(
+                    horizon_L=horizon_L,
+                    batch_M=3,
+                    gamma=gamma,
+                    w_M=1.0,
+                    beta=1.25,
+                    top_k_filter=3,
+                    bandit_window=50,
+                )
+                sel = build_selector(m, cfg, seed=seed * 31 + 11)
+                rng = np.random.default_rng(seed * 1000 + N)
+                recent: list[Transition] = []
+                accs, rets = [], []
+                n_dec = 0
+                t_dec = 0.0
+                for _ in range(5):
+                    s = mdp.reset()
+                    done = False
+                    ep_r, hits, steps = 0.0, 0, 0
+                    while not done:
+                        if len(recent) >= cfg.batch_M:
+                            t0 = time.perf_counter()
+                            res = sel.select(candidates, recent, oracle_index=0)
+                            t_dec += time.perf_counter() - t0
+                            n_dec += 1
+                            idx = res.selected_index
+                        else:
+                            idx = int(rng.integers(len(candidates)))
+                        if idx == 0:
+                            hits += 1
+                        a = int(rng.integers(4)) if rng.random() < 0.02 else int(np.argmax(candidates[idx].q_fn[s]))
+                        ns, r, done = mdp.step(a)
+                        recent.append(Transition(s, a, r, ns, done))
+                        if len(recent) > 64:
+                            recent.pop(0)
+                        sel.observe_reward(idx, r, done)
+                        ep_r += r
+                        s = ns
+                        steps += 1
+                    accs.append(hits / max(steps, 1))
+                    rets.append(ep_r)
+
+                if m == "two_stage_lcb":
+                    rpd = float(sel.rollouts_executed) / max(n_dec, 1)
+                elif m == "bpr":
+                    rpd = 0.0
+                else:
+                    rpd = float(N)
+                per_m[m]["acc"].append(float(np.mean(accs)))
+                per_m[m]["ret"].append(float(np.mean(rets)))
+                per_m[m]["rpd"].append(rpd)
+                per_m[m]["ms"].append((t_dec * 1000.0) / max(n_dec, 1))
+
+        for m in methods:
+            acc_ci = bootstrap_ci(per_m[m]["acc"], stat_fn="mean")
+            out[m]["acc"].append(acc_ci["estimate"])
+            out[m]["acc_ci"].append([acc_ci["ci_low"], acc_ci["ci_high"]])
+            out[m]["ret"].append(float(np.mean(per_m[m]["ret"])))
+            out[m]["rollouts_per_dec"].append(float(np.mean(per_m[m]["rpd"])))
+            out[m]["ms_per_dec"].append(float(np.mean(per_m[m]["ms"])))
+
+    # 2-panel scalability plot
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.2, 4.2))
+    xs = np.asarray(lib_sizes)
+    style = {
+        "value_aware_lcb": ("#1f77b4", "o", "-", "Full Value-Aware LCB O(N·L)"),
+        "two_stage_lcb": ("#2ca02c", "s", "-", "Two-Stage LCB O(N+K·L), K=3"),
+        "value_error": ("#d62728", "^", "--", "Paper Value-Error O(N·L)"),
+        "bpr": ("#9467bd", "d", ":", "BPR (Rosman 2016)"),
+    }
+    for m in methods:
+        col, mk, ls, lbl = style[m]
+        ys = np.asarray(out[m]["acc"])
+        lo = np.asarray([c[0] for c in out[m]["acc_ci"]])
+        hi = np.asarray([c[1] for c in out[m]["acc_ci"]])
+        ax1.plot(xs, ys, marker=mk, ls=ls, color=col, lw=2.0, label=lbl)
+        ax1.fill_between(xs, lo, hi, color=col, alpha=0.14)
+        ax2.plot(xs, out[m]["rollouts_per_dec"], marker=mk, ls=ls, color=col, lw=2.0, label=lbl)
+
+    ax1.set_xlabel("Library Size $N$")
+    ax1.set_ylabel("Optimal Selection Accuracy")
+    ax1.set_title("Exp 5a: Accuracy vs. Library Size $N$")
+    ax1.set_ylim(-0.02, 1.05)
+    ax1.grid(True, alpha=0.28)
+    ax1.legend(fontsize=8)
+
+    ax2.set_xlabel("Library Size $N$")
+    ax2.set_ylabel("Avg. L-Step Rollouts per Decision")
+    ax2.set_title("Exp 5b: Practical Compute Scaling ($K=3$ Pre-Filter)")
+    ax2.grid(True, alpha=0.28)
+    ax2.legend(fontsize=8)
+
+    fig.tight_layout()
+    fig.savefig(out_dir / "exp5_scalability_N.png", dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    return {"lib_sizes": lib_sizes, "methods": out}
+
+
+def run_exp6_cross_task_transfer(
+    out_dir: Path,
+    gamma: float = 0.95,
+    n_seeds: int = 20,
+    horizon_L: int = 20,
+    n_episodes: int = 60,
+) -> dict:
+    """Exp 6: Shifted-Goal Bridge Transfer with NO optimal policy in library (Novotny #5 + Pevny SF+GPI/JSRL/BPR)."""
+    target_spec = GridworldSpec(
+        start_pos=(5, 1),
+        goal_pos=(1, 5),
+        hazard_pos=(3, 5),
+        slip_prob=0.15,
+        step_penalty=-0.1,
+        max_steps=50,
+    )
+    src1_spec = GridworldSpec(
+        start_pos=(5, 1),
+        goal_pos=(1, 4),
+        hazard_pos=(3, 5),
+        slip_prob=0.15,
+        step_penalty=-0.1,
+        max_steps=50,
+    )  # shifted goal (1,4) -> strictly suboptimal on target (1,5), strong bridge into top-right room!
+    src2_spec = GridworldSpec(
+        start_pos=(5, 1),
+        goal_pos=(5, 5),
+        hazard_pos=(3, 5),
+        slip_prob=0.25,
+        action_perm=(2, 3, 0, 1),
+        step_penalty=-0.1,
+        max_steps=50,
+    )
+    src3_spec = GridworldSpec(
+        start_pos=(1, 1),
+        goal_pos=(5, 1),
+        hazard_pos=(1, 5),
+        slip_prob=0.25,
+        action_perm=(1, 2, 3, 0),
+        step_penalty=-0.1,
+        max_steps=50,
+    )
+
+    methods = [
+        "value_aware_lcb",
+        "two_stage_lcb",
+        "value_error",
+        "model_only",
+        "bpr",
+        "jsrl",
+        "sf_gpi",
+        "q_scratch_only",
+        "best_static_source",
+    ]
+    curves: dict[str, np.ndarray] = {m: np.zeros((n_seeds, n_episodes), dtype=np.float64) for m in methods}
+
+    for seed in range(n_seeds):
+        s1_mdp = StochasticGridworldMDP(src1_spec, seed=seed + 10)
+        s2_mdp = StochasticGridworldMDP(src2_spec, seed=seed + 20)
+        s3_mdp = StochasticGridworldMDP(src3_spec, seed=seed + 30)
+
+        q_s1, h_s1 = s1_mdp.make_optimal_q(gamma=gamma), TabularWorldModel.from_mdp(s1_mdp, mode="sample", seed=seed + 10)
+        q_s2, h_s2 = s2_mdp.make_optimal_q(gamma=gamma), TabularWorldModel.from_mdp(s2_mdp, mode="sample", seed=seed + 20)
+        q_s3, h_s3 = s3_mdp.make_optimal_q(gamma=gamma), TabularWorldModel.from_mdp(s3_mdp, mode="sample", seed=seed + 30)
+        src_qs = [q_s1, q_s2, q_s3]
+
+        for m in methods:
+            rng = np.random.default_rng(seed * 200 + 7)
+            env = StochasticGridworldMDP(target_spec, seed=seed * 50 + 3)
+
+            if m == "best_static_source":
+                for ep in range(n_episodes):
+                    s = env.reset()
+                    done, ret = False, 0.0
+                    while not done:
+                        a = int(rng.integers(4)) if rng.random() < 0.02 else int(np.argmax(q_s1[s]))
+                        s, r, done = env.step(a)
+                        ret += r
+                    curves[m][seed, ep] = ret
+                continue
+
+            if m == "sf_gpi":
+                sf = TabularSFGPI([s1_mdp, s2_mdp, s3_mdp], src_qs, gamma=gamma, ridge_lam=0.5)
+                for ep in range(n_episodes):
+                    s = env.reset()
+                    done, ret = False, 0.0
+                    while not done:
+                        q_g = sf.q_gpi()
+                        a = int(rng.integers(4)) if rng.random() < 0.05 else int(np.argmax(q_g[s]))
+                        ns, r, done = env.step(a)
+                        sf.update(ns, r)
+                        ret += r
+                        s = ns
+                    curves[m][seed, ep] = ret
+                continue
+
+            q0 = TabularQLearner(env.num_states, env.num_actions, gamma=gamma, alpha=0.15, seed=seed)
+            h0 = TabularWorldModel(
+                env.num_states,
+                env.num_actions,
+                mode="sample",
+                seed=seed + 88,
+                name="H0_online",
+                prior_alpha=0.01,
+            )
+
+            if m == "q_scratch_only":
+                for ep in range(n_episodes):
+                    eps = max(0.03, 0.25 * (1.0 - ep / (0.7 * n_episodes)))
+                    s = env.reset()
+                    done, ret = False, 0.0
+                    while not done:
+                        a = int(rng.integers(4)) if rng.random() < eps else int(np.argmax(q0.Q[s]))
+                        ns, r, done = env.step(a)
+                        q0.update(s, a, r, ns, done, replay_updates=8)
+                        ret += r
+                        s = ns
+                    curves[m][seed, ep] = ret
+                continue
+
+            candidates = [
+                CandidateSkill("Q_Src_Goal14", q_s1, h_s1),
+                CandidateSkill("Q_WrongDyn1", q_s2, h_s2),
+                CandidateSkill("Q_WrongDyn2", q_s3, h_s3),
+                CandidateSkill("Q_Scratch", q0.Q, h0),
+            ]
+            cfg = SelectionConfig(
+                horizon_L=horizon_L,
+                batch_M=5,
+                gamma=gamma,
+                w_M=1.5,
+                beta=1.25,
+                top_k_filter=2,
+                bandit_window=50,
+                jsrl_init_horizon=12,
+                jsrl_horizon_step=3,
+                jsrl_eval_episodes=5,
+            )
+            if m == "jsrl":
+                sel = build_selector("jsrl", cfg, seed=seed, guide_index=0, explore_index=3)
+            else:
+                sel = build_selector(m, cfg, seed=seed)
+
+            recent: list[Transition] = []
+            for ep in range(n_episodes):
+                eps = max(0.03, 0.25 * (1.0 - ep / (0.7 * n_episodes)))
+                ep_r, _, _ = _run_episode_with_selector(
+                    env, candidates, sel, 3, rng, recent, epsilon=eps, q0_learner=q0, h0_model=h0, q0_index=3
+                )
+                curves[m][seed, ep] = ep_r
+
+    summary_m: dict[str, dict] = {}
+    for m in methods:
+        ci_first = bootstrap_ci(curves[m][:, :10].mean(axis=1), stat_fn="mean")
+        ci_all = bootstrap_ci(curves[m].mean(axis=1), stat_fn="mean")
+        ci_end = bootstrap_ci(curves[m][:, -10:].mean(axis=1), stat_fn="mean")
+        summary_m[m] = {"first10": ci_first, "overall": ci_all, "final10": ci_end}
+
+    plot_curves_with_ci(
+        curves,
+        xlabel="Episode",
+        ylabel="Episode Return",
+        title="Exp 6: Cross-Task Shifted-Goal Transfer (No $Q^*$ in Library; $(1,4) \\to (1,5)$)",
+        save_path=out_dir / "exp6_cross_task_transfer.png",
+    )
+    return {"methods": summary_m}
+
+
+def _write_tier1_markdown(summary: dict, out_path: Path) -> None:
+    lines = ["# Tier-1 Exact-DP Verification Report (20 Seeds)", ""]
+
+    def _add_bar_table(title: str, block: dict) -> None:
+        lines.append(f"## {title}")
+        lines.append("| Method | Accuracy IQM [95% CI] | Return IQM [95% CI] |")
+        lines.append("|---|---:|---:|")
+        accs = block.get("accuracy", {})
+        rets = block.get("returns", block.get("mean_return", {}))
+        for m in accs:
+            a = accs[m] if isinstance(accs[m], dict) else bootstrap_ci(accs[m], stat_fn="mean")
+            r = rets[m] if isinstance(rets[m], dict) else bootstrap_ci(rets[m], stat_fn="mean")
+            lines.append(
+                f"| `{m}` | {a['estimate']:.3f} [{a['ci_low']:.3f}, {a['ci_high']:.3f}] | "
+                f"{r['estimate']:.2f} [{r['ci_low']:.2f}, {r['ci_high']:.2f}] |"
+            )
+        lines.append("")
+
+    for key, title in [
+        ("exp1a_standard", "Exp 1A — Standard Static Selection"),
+        ("exp1b_adversarial", "Exp 1B — Adversarial Static Selection (`Q_Bad_Consistent` + `Q_Overoptimistic`)"),
+        ("exp2a_dynamics_switch", "Exp 2A — Non-Stationary Dynamics+Reward Switch"),
+        ("exp2b_reward_switch", "Exp 2B — Non-Stationary Reward-Only Switch"),
+    ]:
+        if key in summary:
+            _add_bar_table(title, summary[key])
+
+    if "exp5_scalability" in summary:
+        s5 = summary["exp5_scalability"]
+        lines.append("## Exp 5 — Practical Scalability (`N` in `{4, 10, 20, 50}`, `two_stage_lcb` `K=3`)")
+        lines.append("| Method | N | Accuracy [95% CI] | Avg Rollouts/Dec | Decision ms |")
+        lines.append("|---|---:|---:|---:|---:|")
+        for m, md in s5["methods"].items():
+            for i, N in enumerate(s5["lib_sizes"]):
+                lo, hi = md["acc_ci"][i]
+                lines.append(
+                    f"| `{m}` | {N} | {md['acc'][i]:.3f} [{lo:.3f}, {hi:.3f}] | "
+                    f"{md['rollouts_per_dec'][i]:.2f} | {md['ms_per_dec'][i]:.3f} |"
+                )
+        lines.append("")
+
+    if "exp6_cross_task_transfer" in summary:
+        s6 = summary["exp6_cross_task_transfer"]["methods"]
+        lines.append("## Exp 6 — Cross-Task Shifted-Goal Transfer (NO Optimal Skill in Library; $(1,4) \\to (1,5)$)")
+        lines.append("| Method | First-10 Jumpstart [95% CI] | Overall Return [95% CI] | Final-10 Overtake [95% CI] |")
+        lines.append("|---|---:|---:|---:|")
+        for m, d in s6.items():
+            fr = d.get("first10")
+            ov, fn = d["overall"], d["final10"]
+            fr_str = f"{fr['estimate']:.2f} [{fr['ci_low']:.2f}, {fr['ci_high']:.2f}]" if fr else "n/a"
+            lines.append(
+                f"| `{m}` | {fr_str} | "
+                f"{ov['estimate']:.2f} [{ov['ci_low']:.2f}, {ov['ci_high']:.2f}] | "
+                f"{fn['estimate']:.2f} [{fn['ci_low']:.2f}, {fn['ci_high']:.2f}] |"
+            )
+        lines.append("")
+
+    out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Tier-1 Exact Ground-Truth MDP Verification")
     parser.add_argument("--seeds", type=int, default=20)
     parser.add_argument("--horizon-L", type=int, default=20)
     parser.add_argument("--gamma", type=float, default=0.95)
     parser.add_argument("--out-dir", type=str, default="runs/tier1_verification")
+    parser.add_argument(
+        "--only",
+        type=str,
+        default="all",
+        help="Comma-separated subset of {exp0,exp1a,exp1b,exp2a,exp2b,exp3,exp4,exp5,exp6} or 'all'",
+    )
     args = parser.parse_args()
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-
-    print(f"[Tier 1] Running Verification Suite ({args.seeds} seeds, L={args.horizon_L})...", flush=True)
-    exp0 = verify_theorem1(out_dir, gamma=args.gamma, n_seeds=args.seeds)
-    print("[Tier 1] Exp 0 (Theorem 1) done.", flush=True)
-    exp1a = run_exp1_static(out_dir, adversarial=False, gamma=args.gamma, n_seeds=args.seeds, horizon_L=args.horizon_L)
-    print("[Tier 1] Exp 1A (Standard Static) done.", flush=True)
-    exp1b = run_exp1_static(out_dir, adversarial=True, gamma=args.gamma, n_seeds=args.seeds, horizon_L=args.horizon_L)
-    print("[Tier 1] Exp 1B (Adversarial Static) done.", flush=True)
-    exp2a = run_exp2_switching(out_dir, reward_only_shift=False, gamma=args.gamma, n_seeds=args.seeds, horizon_L=args.horizon_L)
-    print("[Tier 1] Exp 2A (Dynamics+Reward Switch) done.", flush=True)
-    exp2b = run_exp2_switching(out_dir, reward_only_shift=True, gamma=args.gamma, n_seeds=args.seeds, horizon_L=args.horizon_L)
-    print("[Tier 1] Exp 2B (Reward-Only Switch) done.", flush=True)
-    exp3 = run_exp3_bootstrapping(out_dir, gamma=args.gamma, n_seeds=args.seeds, horizon_L=args.horizon_L)
-    print("[Tier 1] Exp 3 (Bootstrapping w/ Online H0) done.", flush=True)
-    exp4 = run_exp4_sensitivity_heatmap(out_dir, gamma=args.gamma, n_seeds=min(args.seeds, 12))
-    print("[Tier 1] Exp 4 (Sensitivity Heatmap) done.", flush=True)
-
-    summary = {
-        "exp0_theorem1": exp0,
-        "exp1a_standard": exp1a,
-        "exp1b_adversarial": exp1b,
-        "exp2a_dynamics_switch": exp2a,
-        "exp2b_reward_switch": exp2b,
-        "exp3_bootstrapping": exp3,
-        "exp4_sensitivity": exp4,
-    }
-
     summary_path = out_dir / "summary.json"
-    summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
-    print(f"[Tier 1] Done! Summary saved to {summary_path}")
+    summary: dict = json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.exists() else {}
+    want = {x.strip().lower() for x in args.only.split(",")}
+    run_all = "all" in want
+
+    print(f"[Tier 1] Running Verification Suite (seeds={args.seeds}, L={args.horizon_L}, only={args.only})...", flush=True)
+    if run_all or "exp0" in want:
+        summary["exp0_theorem1"] = verify_theorem1(out_dir, gamma=args.gamma, n_seeds=args.seeds)
+        summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        print("[Tier 1] Exp 0 (Theorem 1) done.", flush=True)
+    if run_all or "exp1a" in want:
+        summary["exp1a_standard"] = run_exp1_static(out_dir, adversarial=False, gamma=args.gamma, n_seeds=args.seeds, horizon_L=args.horizon_L)
+        summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        print("[Tier 1] Exp 1A (Standard Static) done.", flush=True)
+    if run_all or "exp1b" in want:
+        summary["exp1b_adversarial"] = run_exp1_static(out_dir, adversarial=True, gamma=args.gamma, n_seeds=args.seeds, horizon_L=args.horizon_L)
+        summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        print("[Tier 1] Exp 1B (Adversarial Static) done.", flush=True)
+    if run_all or "exp2a" in want:
+        summary["exp2a_dynamics_switch"] = run_exp2_switching(out_dir, reward_only_shift=False, gamma=args.gamma, n_seeds=args.seeds, horizon_L=args.horizon_L)
+        summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        print("[Tier 1] Exp 2A (Dynamics+Reward Switch) done.", flush=True)
+    if run_all or "exp2b" in want:
+        summary["exp2b_reward_switch"] = run_exp2_switching(out_dir, reward_only_shift=True, gamma=args.gamma, n_seeds=args.seeds, horizon_L=args.horizon_L)
+        summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        print("[Tier 1] Exp 2B (Reward-Only Switch) done.", flush=True)
+    if run_all or "exp3" in want:
+        summary["exp3_bootstrapping"] = run_exp3_bootstrapping(out_dir, gamma=args.gamma, n_seeds=args.seeds, horizon_L=args.horizon_L)
+        summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        print("[Tier 1] Exp 3 (Bootstrapping w/ Online H0) done.", flush=True)
+    if run_all or "exp4" in want:
+        summary["exp4_sensitivity"] = run_exp4_sensitivity_heatmap(out_dir, gamma=args.gamma, n_seeds=min(args.seeds, 12))
+        summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        print("[Tier 1] Exp 4 (Sensitivity Heatmap) done.", flush=True)
+    if run_all or "exp5" in want:
+        summary["exp5_scalability"] = run_exp5_scalability(out_dir, gamma=args.gamma, n_seeds=args.seeds, horizon_L=args.horizon_L)
+        summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        print("[Tier 1] Exp 5 (Scalability N=4..50) done.", flush=True)
+    if run_all or "exp6" in want:
+        summary["exp6_cross_task_transfer"] = run_exp6_cross_task_transfer(out_dir, gamma=args.gamma, n_seeds=args.seeds, horizon_L=args.horizon_L)
+        summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        print("[Tier 1] Exp 6 (Cross-Task Transfer, no Q* in library) done.", flush=True)
+
+    _write_tier1_markdown(summary, out_dir / "tier1_report.md")
+    print(f"[Tier 1] Done! Summary saved to {summary_path} and {out_dir / 'tier1_report.md'}")
 
 
 if __name__ == "__main__":

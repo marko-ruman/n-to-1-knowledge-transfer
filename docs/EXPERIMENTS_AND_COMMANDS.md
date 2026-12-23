@@ -124,7 +124,10 @@ nvidia-smi   # pick free GPU IDs, e.g. GPUS="0" or GPUS="0 1"
 | **Gate 3** | `scripts/utia_stage3_all_sources.sh` | `SpaceInvaders`, `StarGunner`, `Breakout` DQNs + WMs (v1) | `GPUS="0 1" bash scripts/utia_stage3_all_sources.sh` |
 | **Gate 3 (WM v2)** | `scripts/utia_stage3_wm_v2.sh` | Upgraded v2 WMs into `*_v2` dirs (auto `bf16`/`fp16`) | `GPUS="0 1" bash scripts/utia_stage3_wm_v2.sh` |
 | **Gate 4A (Pilot)** | `scripts/utia_stage4a_pilot.sh` | 1-seed `exp2a`, `exp2a_hard` (Opt+Partial), `exp2b` (`UP↔DOWN`) at `L=60`, `k=8` | `GPUS="1" bash scripts/utia_stage4a_pilot.sh` |
-| **Gate 4 (Full)** | `scripts/utia_stage4_full_sweeps.sh` | 3-seed 2-cycle `exp2a`/`exp2a_hard`/`exp2b` (+ `W=500` SW-UCB), `exp3` (`Pong` + `onlineH0` + `Breakout`), `exp4` | `GPUS="0 1" USE_WM_V2=1 STAGES="exp2a exp2a_hard exp2b" bash scripts/utia_stage4_full_sweeps.sh` |
+| **Gate 4 (Full)** | `scripts/utia_stage4_full_sweeps.sh` | 3-seed 2-cycle `exp2a`/`exp2a_hard` (`M=16`)/`exp2b` (+ `W=500` SW-UCB), `exp1_bandit_refresh`, `exp3`, `exp4` | `GPUS="0 1" USE_WM_V2=1 STAGES="exp1_bandit_refresh exp2a exp2a_hard" bash scripts/utia_stage4_full_sweeps.sh` |
+| **Gate 4 (Exp 3 Overtake)** | `scripts/utia_stage4_exp3_overtake.sh` | Figure-5 overtake suite: Pong (`800k`) & Breakout (`500k`), `train_freq=2`, multi-step `onlineH0`, `q0_eval` every 25k, plus `exp4` | `GPUS="0 1" RUN_EXP4=1 bash scripts/utia_stage4_exp3_overtake.sh` |
+| **Gate 5 (Defense Probe)** | `scripts/07_probe_ale_difficulties.py` | ~30s zero-shot probe across ALE modes/difficulties (`Pong d=2,3`, `Breakout d=1`, `SI m=1,d=1`) | `python scripts/07_probe_ale_difficulties.py --episodes 5 --out-dir reports/gate5_defense` |
+| **Gate 5 (Defense Extras)** | `scripts/utia_stage5_defense_extras.sh` | `probe`, `bpr`, `two_stage` (`O(N+K·L)`), `jsrl`, `exp5` (no $Q^*$ in library), optional `seeds5` (seeds 3 & 4) | `GPUS="0 1" STAGES="probe bpr two_stage jsrl exp5" bash scripts/utia_stage5_defense_extras.sh` |
 
 > **Gate 4 multi-server split:** Run `STAGES="exp2a exp2a_hard exp2b"` on `lachtan` and `STAGES="exp3 exp4"` on `kasuar` (set `USE_WM_V2=1` once v2 models win on GIF/`rew_mae`, and override `WM_SG=runs/atari_wms/star_gunner_v2_a5000/world_model.pt` if kept in that dir).
 
@@ -196,3 +199,67 @@ scp -r ruman@panda.utia.cas.cz:~/N-to-1/reports/gate2b c:\Users\marko\PycharmPro
 scp -r ruman@panda.utia.cas.cz:~/N-to-1/reports/gate3  c:\Users\marko\PycharmProjects\N-to-1\reports\gate3
 scp -r ruman@panda.utia.cas.cz:~/N-to-1/reports/gate4  c:\Users\marko\PycharmProjects\N-to-1\reports\gate4
 ```
+
+---
+
+## 5. PhD Defense Objection-to-Evidence Map (Paper F)
+
+Maps every Paper F objection from **doc. Ondřej Straka**, **Assoc. Prof. Petr Novotný**, and **doc. Tomáš Pevný** directly to code, experiments, and results.
+
+| Opponent & Objection | Evidence / Experiment | Script / Selector |
+|---|---|---|
+| **Straka #9 & Defense Q2:** Corrected Theorem 1 measures internal consistency ($Q^{\pi_Q}$), not optimality ($Q^*$) | Exact telescoping identity (`2.66e-15` residual) + `Q_Bad_Consistent` stress test: `value_error` fails (`0.122, -19.71` on Atari `exp1b`), `value_aware_lcb` succeeds (`0.905, +16.89`). | `01_verify_tabular.py` (Exp 0, 1B), `05_run_atari_experiment.py` (`exp1b`) |
+| **Straka #10:** Behavior with less accurate world models | Pong data-fraction curve (`5%, 15%, 30%, 60%` replay) + Exact-DP noise heatmap (`sigma in [0, 0.5]`) + `v1` vs `v2` WM ablation (`eps_m` halved, `eps_r` -69%). | `exp4` (`utia_stage4_exp3_overtake.sh`), `01_verify_tabular.py` (Exp 4) |
+| **Straka #10 & Novotný Q6:** Practical scalability to larger libraries $N$ / filter-then-rank | `TwoStageValueAwareLCBSelector` (`O(N + K·L)` with exact tie preservation): Exact-DP `N in {4, 10, 20, 50}` (`K=3`) + Atari `exp2a_hard` (`N=6, K=2`, ~3× rollout reduction). | `criteria.py` (`two_stage_lcb`), `01_verify_tabular.py` (Exp 5), `utia_stage5_defense_extras.sh` (`two_stage`) |
+| **Novotný #1:** Multi-seed rigor & CIs (`rliable`, Agarwal et al. 2021) | 20 seeds (Exact-DP) + 3 seeds (Atari) with bootstrap 95% CIs + IQM (`exp1b`/`exp2a`/`exp2b` CI widths `<0.02`); optional `seeds5` stage adds seeds `3, 4` for `exp1b` & `exp2b`. | `06_analyze_runs.py`, `utia_stage5_defense_extras.sh` (`seeds5`) |
+| **Novotný #2:** Hyperparameter selection (`L`, `w_M`, `M`) & interaction cost | 8-point `L in {1..100}` sweep (flat plateau `[40, 100]`), universal `w_M=6.0` scale-invariant penalty, `batch_M=8/16` accounting. | Gate 2B (`L` sweep), `criteria.py` |
+| **Novotný (ablations & baselines):** `naive_td`, `model_only`, term-by-term ablations | Every main table includes `naive_td`, `model_only`, `value_error`, `model_return`, `sliding_bandit` (`W=50` & `W=500`), and `value_aware_lcb`. | `exp1a`, `exp1b`, `exp2a`, `exp2a_hard`, `exp2b` |
+| **Novotný #5 & Pevný Ref. [19]:** Related-but-different task (NO $Q^*$ in library) | **Atari ALE difficulty/mode transfer (`exp5`)**: reuse `(Q_opt, H)` from easy default `(m=0,d=0)` to jumpstart & overtake on harder `Pong d=2/3` / `Breakout d=1` / `SI m=1`. **Exact-DP Exp 6**: shifted goal `(1,5) -> (1,4)`. | `07_probe_ale_difficulties.py`, `utia_stage5_defense_extras.sh` (`exp5`), `01_verify_tabular.py` (Exp 6) |
+| **Pevný (missing baselines):** BPR [Rosman 2016], SF+GPI [Barreto 2017], JSRL [Uchendu 2023], Oracle | Implemented `bpr`, `jsrl`, `oracle` for **both** Atari & Exact-DP; exact `TabularSFGPI` in Exact-DP Exp 6 (and explain why SF+GPI cannot run across different-dynamics Atari games). | `criteria.py` (`bpr`, `jsrl`), `01_verify_tabular.py` (`TabularSFGPI`), `utia_stage5_defense_extras.sh` (`bpr`, `jsrl`) |
+| **Novotný (overselling):** `"99% reduction"` reflects optimal $Q$ in library | Acknowledge explicitly: `exp1a`/`exp2a` measure *skill identification*, while genuine *transfer speedup & overtaking* are measured in `exp3` (`Pong 800k`, `Breakout 500k` w/ multi-step `onlineH0` & `q0_eval`) and `exp5`. | `utia_stage4_exp3_overtake.sh`, `utia_stage5_defense_extras.sh` (`exp5`) |
+
+> **Scope note:** The above fully addresses **Paper F**. Prepare separate defense slides/answers for **Papers A–B** (deliberation cost / BSc overlap), **Papers C–D** (Mixture Ratio vs. MoE/flows/PCs / MSc overlap), and **Paper E** (RL-CycleGAN [Rao 2020], Zhang 2021, RetinaGAN, PAD, ILA, SCMA, rotation layer, $\lambda_Q=0$).
+
+### Exact-DP Verification Results Snapshot (20 Seeds, `L = 20`)
+Full report: `runs/tier1_verification/tier1_report.md` | Plots: `runs/tier1_verification/exp5_scalability_N.png`, `runs/tier1_verification/exp6_cross_task_transfer.png`.
+
+#### Exp 1B — Adversarial Static Selection (`Q_Bad_Consistent` + `Q_Overoptimistic`, 20 seeds)
+*(Note: `exp1b` below predates the addition of `bpr` and `two_stage_lcb`, which are evaluated across `N in {4, 10, 20, 50}` in Exp 5 and on cross-task transfer in Exp 6.)*
+| Method | Accuracy IQM [95% CI] | Return IQM [95% CI] |
+|---|---:|---:|
+| `oracle` | `0.988 [0.987, 0.990]` | `9.03 [9.00, 9.05]` |
+| `naive_td` | `0.412 [0.340, 0.512]` | `2.49 [-0.87, 5.67]` |
+| `model_only` | `0.202 [0.194, 0.209]` | `-4.18 [-4.91, -3.11]` |
+| `sliding_bandit` | `0.278 [0.165, 0.521]` | `-1.84 [-3.96, 1.90]` |
+| `value_error` | `0.001 [0.000, 0.001]` | `-5.00 [-5.00, -5.00]` |
+| `model_return` | `0.001 [0.000, 0.003]` | `-5.00 [-5.00, -4.89]` |
+| `value_aware_lcb` | **`0.957 [0.939, 0.966]`** | **`8.96 [8.90, 9.01]`** |
+
+#### Exp 5 — Practical Scalability (`N` in `{4, 10, 20, 50}`, `two_stage_lcb` `K=3`, 20 seeds)
+| Method | `N` | Accuracy [95% CI] | Avg Rollouts/Dec | Decision ms |
+|---|---:|---:|---:|---:|
+| `value_aware_lcb` | 4 | `0.938 [0.929, 0.947]` | `4.00` | `2.253` |
+| `value_aware_lcb` | 10 | `0.886 [0.865, 0.906]` | `10.00` | `4.901` |
+| `value_aware_lcb` | 20 | `0.884 [0.862, 0.903]` | `20.00` | `9.035` |
+| `value_aware_lcb` | 50 | `0.869 [0.847, 0.887]` | `50.00` | `36.952` |
+| `two_stage_lcb` | 4 | `0.938 [0.921, 0.953]` | **`3.04`** | `2.352` |
+| `two_stage_lcb` | 10 | `0.910 [0.892, 0.928]` | **`3.04`** | `2.597` |
+| `two_stage_lcb` | 20 | `0.917 [0.900, 0.933]` | **`3.01`** | `3.286` |
+| `two_stage_lcb` | 50 | **`0.908 [0.887, 0.924]`** | **`3.32`** *(15.1× fewer)* | **`9.092`** *(4.1× faster)* |
+| `value_error` | 4 → 50 | `0.003` → `0.000` | `4.00` → `50.00` | `2.491` → `27.385` |
+| `bpr` | 4 → 50 | `0.241` → `0.019` | `0.00` | `0.231` → `2.641` |
+
+#### Exp 6 — Cross-Task Shifted-Goal Transfer (NO Optimal Skill in Library; `(1,4) → (1,5)`, 20 seeds)
+| Method | First-10 Jumpstart [95% CI] | Overall Return [95% CI] | Final-10 Overtake [95% CI] |
+|---|---:|---:|---:|
+| `value_aware_lcb` | `7.50 [6.81, 8.03]` | `8.56 [8.43, 8.68]` | `8.82 [8.58, 8.97]` |
+| `two_stage_lcb` | **`7.88 [7.44, 8.18]`** | **`8.58 [8.47, 8.68]`** | `8.85 [8.62, 8.99]` |
+| `value_error` | `2.00 [0.83, 3.18]` | `7.43 [7.18, 7.70]` | `8.83 [8.67, 8.94]` |
+| `model_only` | `5.75 [5.13, 6.39]` | `8.15 [7.97, 8.33]` | **`8.94 [8.88, 9.00]`** |
+| `bpr` | `-0.39 [-1.86, 1.24]` | `2.83 [0.40, 5.22]` | `3.52 [0.69, 6.28]` |
+| `jsrl` | `5.66 [4.65, 6.58]` | `8.22 [8.02, 8.41]` | `8.85 [8.67, 8.97]` |
+| `sf_gpi` *(source-MDP SFs)* | `-4.28 [-4.55, -4.02]` | `-4.84 [-4.87, -4.81]` | `-4.94 [-5.00, -4.81]` |
+| `q_scratch_only` | `-5.13 [-6.10, -3.97]` | `5.17 [4.71, 5.63]` | `8.67 [8.36, 8.90]` |
+| `best_static_source` | `4.41 [3.53, 5.21]` | `4.87 [4.59, 5.15]` | `4.70 [3.91, 5.49]` |
+
+> **Honesty note on `sf_gpi`:** When successor features $\psi^{\pi_i}$ are strictly precomputed on each source MDP (no target-dynamics/terminal leakage), `sf_gpi` fails here because `src1` treats `(1,4)` as absorbing (`done_mask[(1,4)] = True`), leaving `(1,5)` unvisited under uniform `-0.1` step penalties. Under Barreto et al. (2017)'s stronger assumption of exact shared dynamics & known target terminal mask, `TabularSFGPI` achieves `~9.00` (5-seed check).

@@ -26,6 +26,7 @@ class TabularWorldModel:
         mode: str = "sample",
         noise_level: float = 0.0,
         reward_noise_std: float = 0.0,
+        prior_alpha: float = 0.1,
         seed: int = 0,
         name: str = "tabular_model",
     ) -> None:
@@ -37,12 +38,13 @@ class TabularWorldModel:
 
         if P is None:
             # Online empirical model initialized with uniform Laplace prior
+            alpha = float(prior_alpha)
             self.online = True
-            self.counts = np.full((num_states, num_actions, num_states), 0.1, dtype=np.float64)
+            self.counts = np.full((num_states, num_actions, num_states), alpha, dtype=np.float64)
             self.count_totals = np.sum(self.counts, axis=2)
             self.r_sum = np.zeros((num_states, num_actions, num_states), dtype=np.float64)
             self.d_sum = np.zeros(num_states, dtype=np.float64)
-            self.d_cnt = np.full(num_states, 0.1, dtype=np.float64)
+            self.d_cnt = np.full(num_states, alpha, dtype=np.float64)
             self.P = self.counts / self.count_totals[:, :, None]
             self.R = np.zeros((num_states, num_actions, num_states), dtype=np.float64)
             self.r_sa = np.zeros((num_states, num_actions), dtype=np.float64)

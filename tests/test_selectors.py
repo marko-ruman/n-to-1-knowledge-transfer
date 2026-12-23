@@ -106,3 +106,58 @@ def test_sliding_bandit_expires_stale_arms_globally() -> None:
     sel.observe_reward(0, 0.0)
     res2 = sel.select(candidates, [], force=True)
     assert res2.selected_index == 1
+
+
+def test_two_stage_bpr_and_jsrl_selectors() -> None:
+    mdp = StochasticGridworldMDP(seed=0)
+    wrong_mdp = StochasticGridworldMDP(seed=5)
+    h_exact = TabularWorldModel.from_mdp(mdp, mode="sample", seed=0)
+    h_wrong = TabularWorldModel.from_mdp(mdp, mode="sample", noise_level=0.7, reward_noise_std=2.0, seed=9)
+    q_opt = mdp.make_optimal_q(gamma=0.95)
+    q_part = mdp.make_partial_q(gamma=0.95, episodes=5, seed=1)
+    q_wrong = wrong_mdp.make_random_q(seed=3)
+
+    s0 = mdp.pos_to_state(mdp.spec.start_pos)
+    ns, r, done = mdp.step(1)
+    trs = [Transition(s0, 1, r, ns, done), Transition(s0, 0, -0.1, s0, False), Transition(s0, 2, -0.1, s0, False)]
+
+    # 1) Two-Stage LCB prunes wrong model, preserves exact ties on h_exact, tracks rollout savings
+    cands = [
+        CandidateSkill("Q_Opt", q_opt, h_exact),
+        CandidateSkill("Q_Part", q_part, h_exact),
+        CandidateSkill("Q_Wrong1", q_wrong, h_wrong),
+        CandidateSkill("Q_Wrong2", q_wrong, h_wrong),
+    ]
+    cfg = SelectionConfig(horizon_L=10, batch_M=3, gamma=0.95, w_M=2.0, top_k_filter=2)
+    ts = build_selector("two_stage_lcb", cfg, seed=0)
+    res = ts.select(cands, trs)
+    assert res.selected_index in (0, 1)
+    assert ts.rollouts_executed == 2
+    assert ts.rollouts_total_possible == 4
+
+    # 2) BPR pulls untried arms first, then prefers higher-reward arm
+    bpr = build_selector("bpr", SelectionConfig(bandit_window=20, bpr_sigma=0.5), seed=0)
+    r0 = bpr.select(cands[:2], trs, force=True)
+    assert np.isinf(r0.diagnostics[r0.selected_index].score)
+    bpr.observe_reward(0, 1.0)
+    r1 = bpr.select(cands[:2], trs, force=True)
+    assert r1.selected_index == 1
+    bpr.observe_reward(1, -1.0)
+    for _ in range(5):
+        bpr.observe_reward(0, 1.0)
+    r2 = bpr.select(cands[:2], trs, force=True)
+    assert r2.selected_index == 0
+
+    # 3) JSRL follows guide for current_horizon steps, switches to explore, and shrinks horizon
+    j_cfg = SelectionConfig(jsrl_init_horizon=2, jsrl_horizon_step=1, jsrl_eval_episodes=2, select_every_k=10)
+    jsrl = build_selector("jsrl", j_cfg, seed=0, guide_index=0, explore_index=1)
+    assert jsrl.select(cands[:2], trs).selected_index == 0
+    jsrl.observe_reward(0, 0.5, done=False)
+    assert jsrl.select(cands[:2], trs).selected_index == 0
+    jsrl.observe_reward(0, 0.5, done=False)
+    # Must bypass select_every_k=10 cache right at horizon boundary!
+    assert jsrl.select(cands[:2], trs).selected_index == 1
+    jsrl.observe_reward(1, 0.5, done=True)
+    for _ in range(3):
+        jsrl.observe_reward(0, 1.0, done=True)
+    assert jsrl.current_horizon == 1

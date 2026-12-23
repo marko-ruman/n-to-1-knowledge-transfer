@@ -112,6 +112,8 @@ def run_atari_eval_episodes(
     q0_train_freq: int = 4,
     q0_eval_every: int = 0,
     q0_eval_env_id: str = "",
+    q0_eval_mode: int | None = None,
+    q0_eval_difficulty: int | None = None,
     h0_update_every: int = 16,
     h0_multistep: bool = False,
 ) -> dict:
@@ -245,6 +247,8 @@ def run_atari_eval_episodes(
                     clip_rewards=True,
                     episodic_life=False,
                     full_action_space=True,
+                    mode=q0_eval_mode,
+                    difficulty=q0_eval_difficulty,
                 )
                 q0_agent.online_net.eval()
                 eval_raws: list[float] = []
@@ -315,7 +319,7 @@ def main() -> None:
         "--experiment",
         type=str,
         required=True,
-        choices=["exp1a", "exp1b", "exp2a", "exp2a_hard", "exp2b", "exp3"],
+        choices=["exp1a", "exp1b", "exp2a", "exp2a_hard", "exp2b", "exp3", "exp5"],
     )
     parser.add_argument("--selector", type=str, default="value_aware_lcb")
     parser.add_argument("--horizon-L", type=int, default=20, help="Arbitrary rollout horizon L >= 1")
@@ -328,6 +332,14 @@ def main() -> None:
     parser.add_argument("--select-every-k", type=int, default=1)
     parser.add_argument("--bandit-window", type=int, default=50)
     parser.add_argument("--bandit-c", type=float, default=1.0)
+    parser.add_argument("--top-k-filter", type=int, default=2)
+    parser.add_argument("--filter-eps-tol", type=float, default=None)
+    parser.add_argument("--jsrl-init-horizon", type=int, default=400)
+    parser.add_argument("--jsrl-horizon-step", type=int, default=50)
+    parser.add_argument("--jsrl-eval-episodes", type=int, default=10)
+    parser.add_argument("--env-mode", type=int, default=None)
+    parser.add_argument("--env-difficulty", type=int, default=None)
+    parser.add_argument("--exp5-with-scratch", action="store_true", help="Include online Q_Scratch in Exp 5 cross-difficulty transfer")
     parser.add_argument("--fixed-index", type=int, default=0, help="Candidate index when --selector fixed")
     parser.add_argument("--decoupled", action="store_true")
     parser.add_argument("--no-scale-model-penalty", action="store_true")
@@ -387,11 +399,19 @@ def main() -> None:
         select_every_k=args.select_every_k,
         bandit_window=args.bandit_window,
         bandit_c=args.bandit_c,
+        top_k_filter=args.top_k_filter,
+        filter_eps_tol=args.filter_eps_tol,
+        jsrl_init_horizon=args.jsrl_init_horizon,
+        jsrl_horizon_step=args.jsrl_horizon_step,
+        jsrl_eval_episodes=args.jsrl_eval_episodes,
     )
     if args.selector.lower() == "fixed":
         sel = build_selector(
             args.selector, cfg, seed=args.seed, fixed_index=args.fixed_index, label=f"fixed_{args.fixed_index}"
         )
+    elif args.selector.lower() == "jsrl":
+        exp_idx = (len(args.switch_qs) if args.exp5_with_scratch else 0) if args.experiment == "exp5" else 1
+        sel = build_selector(args.selector, cfg, seed=args.seed, guide_index=0, explore_index=exp_idx)
     else:
         sel = build_selector(args.selector, cfg, seed=args.seed)
 
@@ -479,8 +499,94 @@ def main() -> None:
         )
         env.close()
 
+    elif args.experiment == "exp5":
+        # Cross-difficulty / cross-mode ALE transfer (NO optimal policy for target in source library)
+        env = make_atari_env(
+            args.target_env,
+            seed=args.seed,
+            clip_rewards=True,
+            full_action_space=True,
+            mode=args.env_mode,
+            difficulty=args.env_difficulty,
+        )
+        candidates = [
+            CandidateSkill(f"Q_Src{i}", _load_q(qp, args.device), _load_wm(hp, args.device, f"H_Src{i}"))
+            for i, (qp, hp) in enumerate(zip(args.switch_qs, args.switch_hs))
+        ]
+        if args.exp5_with_scratch:
+            q0_agent = DoubleDQNAgent(
+                num_actions=18,
+                lr=args.q0_lr,
+                target_update_freq=250,
+                n_step=3,
+                loss_type="mse",
+                adam_eps=1e-8,
+                device=args.device,
+            )
+            q0_buffer = AtariReplayBuffer(capacity=args.q0_buffer_capacity)
+            if args.online_h0:
+                h0 = AtariWorldModel(num_actions=18, base_channels=32, name="H0_online").to(args.device)
+                if args.h0_multistep:
+                    h0_total_steps = max(10_000, (args.max_steps or 500_000) // max(1, args.h0_update_every))
+                    h0_trainer = WorldModelTrainer(
+                        h0,
+                        total_steps=h0_total_steps,
+                        amp_mode="auto",
+                        reward_class_weights=(1.5, 0.8, 1.5),
+                        device=args.device,
+                    )
+                else:
+                    h0_trainer = WorldModelTrainer(h0, device=args.device)
+            else:
+                h0 = candidates[0].env_model
+            candidates.append(CandidateSkill("Q_Scratch", q0_agent.online_net, h0))
+            q0_index = len(candidates) - 1
+            res = run_atari_eval_episodes(
+                env,
+                candidates,
+                sel,
+                args.episodes,
+                lambda ep, info: q0_index,
+                rng,
+                ep_logger=ep_logger,
+                epsilon=args.exp3_eps_start,
+                eps_end=args.exp3_eps_end,
+                eps_decay_steps=args.exp3_eps_decay_steps,
+                max_steps=args.max_steps,
+                q0_agent=q0_agent,
+                q0_buffer=q0_buffer,
+                h0_trainer=h0_trainer,
+                q0_index=q0_index,
+                q0_train_freq=args.q0_train_freq,
+                q0_eval_every=args.q0_eval_every,
+                q0_eval_env_id=args.target_env,
+                q0_eval_mode=args.env_mode,
+                q0_eval_difficulty=args.env_difficulty,
+                h0_update_every=args.h0_update_every,
+                h0_multistep=args.h0_multistep,
+            )
+        else:
+            res = run_atari_eval_episodes(
+                env,
+                candidates,
+                sel,
+                args.episodes,
+                lambda ep, info: 0,
+                rng,
+                ep_logger=ep_logger,
+                max_steps=args.max_steps,
+            )
+        env.close()
+
     else:  # exp3
-        env = make_atari_env(args.target_env, seed=args.seed, clip_rewards=True, full_action_space=True)
+        env = make_atari_env(
+            args.target_env,
+            seed=args.seed,
+            clip_rewards=True,
+            full_action_space=True,
+            mode=args.env_mode,
+            difficulty=args.env_difficulty,
+        )
         h_tgt = _load_wm(args.h_target, args.device, "H_source")
         q_part = _load_q(args.q_partial, args.device)
         q0_agent = DoubleDQNAgent(
@@ -534,10 +640,17 @@ def main() -> None:
             q0_train_freq=args.q0_train_freq,
             q0_eval_every=args.q0_eval_every,
             q0_eval_env_id=args.target_env,
+            q0_eval_mode=args.env_mode,
+            q0_eval_difficulty=args.env_difficulty,
             h0_update_every=args.h0_update_every,
             h0_multistep=args.h0_multistep,
         )
         env.close()
+
+    if hasattr(sel, "rollouts_total_possible") and getattr(sel, "rollouts_total_possible", 0) > 0:
+        res["two_stage_rollouts_executed"] = int(sel.rollouts_executed)
+        res["two_stage_rollouts_possible"] = int(sel.rollouts_total_possible)
+        res["two_stage_rollout_ratio"] = float(sel.rollouts_executed) / float(sel.rollouts_total_possible)
 
     out_p.write_text(json.dumps({"args": vars(args), "results": res}, indent=2), encoding="utf-8")
     print(

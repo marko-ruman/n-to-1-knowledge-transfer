@@ -187,6 +187,8 @@ def make_atari_env(
     repeat_action_probability: float = 0.0,
     full_action_space: bool = True,
     fire_reset: bool | None = None,
+    mode: int | None = None,
+    difficulty: int | None = None,
 ) -> gym.Env:
     """Create standardized Atari env on the unified 18-action ALE space."""
     register_ale()
@@ -195,6 +197,10 @@ def make_atari_env(
         "full_action_space": full_action_space,
         "repeat_action_probability": repeat_action_probability,
     }
+    if mode is not None:
+        kwargs["mode"] = int(mode)
+    if difficulty is not None:
+        kwargs["difficulty"] = int(difficulty)
     if "NoFrameskip" not in env_id:
         kwargs["frameskip"] = 1
     env = gym.make(env_id, **kwargs)
