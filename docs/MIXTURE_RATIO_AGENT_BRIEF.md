@@ -1,6 +1,6 @@
 # Agent Handoff Brief — Mixture Ratio Defense Experiments (Papers C & D)
 
-> **Instructions for the new agent:** Read this brief together with the user's existing discrete-only Mixture Ratio (MR) Python repo and the attached **Paper C** PDF (*Kárný & Ruman, "Mixture ratio modeling of dynamic systems", Int. J. Adapt. Control Signal Process., 2021, 35:660–675, DOI: `10.1002/acs.3219`*). Keep all code, outputs, and reports inside the **Mixture Ratios repo** — do NOT modify the `N-to-1` RL repo.
+> **Instructions for the new agent:** Read this brief together with the user's existing discrete-only Mixture Ratio (MR) Python repo and **both** attached PDFs: **Paper C** (*Kárný & Ruman, IJACSP 2021, 35:660–675, DOI: `10.1002/acs.3219`*) and **Paper D** (*Ruman & Kárný, ICCAIRO 2019, "Dynamic Mixture Ratio Model"*). Keep all code, outputs, and reports inside the **Mixture Ratios repo** — do NOT modify the `N-to-1` RL repo.
 
 ---
 
@@ -52,13 +52,14 @@ You are running targeted, **CPU-only**, rigorous benchmark experiments to close 
 
 Run sequentially as **Gate 0 → Gate 4** so you verify correctness before launching bigger sweeps.
 
-### Gate 0 — Audit & Reproduce Paper C §5.3 Sanity Check
-- **Goal:** Prove the refactored/optimized discrete implementation faithfully matches Paper C.
-- **Setup:** Exact Paper C §5.3 setting: $|O|=5$, $\rho_t = (O_{t-1}, O_{t-2})$, $|c|=2$, $|t|=500$, **200 MC runs** for:
+### Gate 0 — Audit & Reproduce Paper C §5.3 & Paper D §V Sanity Check
+- **Goal:** Prove the refactored/optimized discrete implementation faithfully matches **both** Paper C (Table 1) and Paper D (Tables I & II).
+- **Important paper quirk to check:** Paper D §V uses the exact discrete Markov-chain model (`|O|=5`, `ρ_t=(O_{t-1}, O_{t-2})`, `|c|=2`, `v_0=1`, `V_{0;c}=1`), writes *"500 observations"* in prose, yet plots and labels **`KL^{200}`** in Tables I & II (identical Case 1 & 3 means `-0.7001 / -9.1191` to Paper C Table 1!). Evaluate at **both `t=200` and `t=500`** across **200 MC runs** for:
   1. $E = M$ (random $\Theta_M$),
   2. $E = S$ (random $\Theta_S$),
   3. $E = \underline{M}$ (fixed $\underline{\Theta}_M$ with truly dynamic weights).
-- **Check:** Compare $\Delta = D(E\|M) - D(E\|S)$ mean/median/std against **Paper C Table 1** (`-0.7001 / -0.5729 / -9.1191`). If any sign or magnitude disagrees sharply, fix the bug before proceeding!
+- **Also reproduce Paper D Table II (forgetting ablation on stationary data, 100 MC runs):** Paper D used the **2014 Kárný forgetting formula** ($\lambda_t = (\int M_t P_{t-1})^2 / \int M_t^2 P_{t-1}$), whereas Paper C §4.3 uses the **forecast-ratio formula** ($\lambda_t^{-1} = 1 + \dots I_{-1}(\text{old})/I_{-1}(\text{new})$). In Paper D Table II, forgetting actually *hurt* on stationary data (`KL^200` diff mean `+0.5733`, last-step diff `+0.000773`). **Compare ALL THREE variants** (`MR_no_forget`, `MR_forget_paperD`, `MR_forget_paperC`) on both stationary and non-stationary streams!
+- **Check:** Compare $\Delta = D(E\|M) - D(E\|S)$ mean/median/std against **Paper C Table 1** (`-0.7001 / -0.5729 / -9.1191`) and **Paper D Table I** (`-0.7001 / -0.6029 / -9.1191`). If any sign or magnitude disagrees sharply, fix the bug before proceeding!
 - **Benchmark runtime** (ms/step) before and after optimization.
 
 ### Experiment 1 — Non-MR Data-Generating Processes (Straka #6 + Novotný §3.2)
@@ -69,13 +70,14 @@ Include **3 genuinely distinct discrete/discretized dynamic processes** ($|O| \i
 3. **Non-Stationary Abrupt-Switch Stream (tests forgetting $\lambda_t, \lambda_{t;c}$!):** Switches between two distinct transition dynamics halfway through ($t=500$, and a 3-phase switch `A → B → A` at $t=400, 800$ over $|t|=1200$).
 
 **Baselines (ALL evaluated on the EXACT same prequential single-pass stream $P(O_t \mid O_{<t})$!):**
-1. **`MR` (Paper C, full):** dynamic-weight Mixture Ratio with Taylor projection + **component-wise data-dependent forgetting** ($\lambda_t, \lambda_{t;c}$).
-2. **`MR_no_forget` (ablation):** MR with forgetting disabled ($\lambda_t = \lambda_{t;c} = 1$).
-3. **`StdMix` (Paper C baseline):** constant-weight Bayesian dynamic mixture (Kárný 2014).
-4. **`MoE_online` (Novotný §3.2 / Straka #4):** Input-gated **Mixture of Experts** (softmax/logistic gating network $w_c(\rho_t)$ over categorical experts, trained online with SGD/Adam — report both **strict single-pass** and **windowed mini-batch online** variants so the comparison is completely fair!).
-5. **`HMM_online` or `GMAR_discrete` (Straka #4/#6):** Discrete dynamic-weight Markov switching / **exact-order empirical Markov table** with Dirichlet smoothing (`Dirichlet(α)` over $O_{t-1}, O_{t-2}$ — crucial sanity baseline for small $|O|$!).
-6. **`AR_neural_online` (Pevný Ref. [17]):** Lightweight discrete **autoregressive MLP** (one-hot $(O_{t-1}, O_{t-2})$ → softmax over $O_t$), evaluated both **strict single-pass online** and **offline pre-trained upper bound** (on train split).
-7. **`PC_or_Flow_note`:** See Experiment 3 below (discrete **Chow-Liu / Sum-Product / Probabilistic Circuit** or **Discrete/Categorical Autoregressive Flow** — use `numpy`/`torch` CPU implementation or clearly evaluate on held-out tabular/sequence splits with **both** NLL and online update time).
+1. **`MR_forget_paperC` (Paper C §4.3, full):** dynamic-weight Mixture Ratio with Taylor projection + **Paper C forecast-ratio component-wise forgetting** ($\lambda_t, \lambda_{t;c}$).
+2. **`MR_forget_paperD` (Paper D Remark 1):** same MR with **Paper D's 2014 Kárný forgetting formula** (directly resolves Paper D Table II's open question!).
+3. **`MR_no_forget` (ablation):** MR with forgetting disabled ($\lambda_t = \lambda_{t;c} = 1$).
+4. **`StdMix` (Paper C/D baseline):** constant-weight Bayesian dynamic mixture (Kárný 2014).
+5. **`MoE_online` (Novotný §3.2 / Straka #4):** Input-gated **Mixture of Experts** (softmax/logistic gating network $w_c(\rho_t)$ over categorical experts, trained online with SGD/Adam — report both **strict single-pass** and **windowed mini-batch online** variants so the comparison is completely fair!).
+6. **`HMM_online` or `GMAR_discrete` (Straka #4/#6):** Discrete dynamic-weight Markov switching / **exact-order empirical Markov table** with Dirichlet smoothing (`Dirichlet(α)` over $O_{t-1}, O_{t-2}$ — crucial sanity baseline for small $|O|$!).
+7. **`AR_neural_online` (Pevný Ref. [17]):** Lightweight discrete **autoregressive MLP** (one-hot $(O_{t-1}, O_{t-2})$ → softmax over $O_t$), evaluated both **strict single-pass online** and **offline pre-trained upper bound** (on train split).
+8. **`PC_or_Flow_note`:** See Experiment 3 below (discrete **Chow-Liu / Sum-Product / Probabilistic Circuit** or **Discrete/Categorical Autoregressive Flow** — use `numpy`/`torch` CPU implementation or clearly evaluate on held-out tabular/sequence splits with **both** NLL and online update time).
 
 **Metrics (per step $t$ and cumulative):**
 - Cumulative **prequential Negative Log-Likelihood (NLL)** $= -\sum_{t=1}^{T} \ln \hat{P}(O_t \mid O_{<t})$ *(equals $D(E\|L)$ up to the constant true entropy — so works on real data where true $E$ is unknown!)*,
