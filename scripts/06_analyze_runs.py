@@ -168,7 +168,14 @@ def _analyze_experiments(runs_dir: Path, out_dir: Path) -> tuple[list[dict[str, 
                 exp = f"{parts[0]}_{parts[1]}"
         elif exp == "exp3":
             env_raw = str(args.get("target_env", "PongNoFrameskip-v4")).replace("NoFrameskip-v4", "").lower()
-            exp = f"exp3_{env_raw}_onlineH0" if args.get("online_h0", False) else f"exp3_{env_raw}"
+            if args.get("online_h0", False):
+                decay_steps = int(args.get("exp3_eps_decay_steps", 100000))
+                if decay_steps > 100000:
+                    exp = f"exp3_{env_raw}_onlineH0_eps{decay_steps // 1000}k"
+                else:
+                    exp = f"exp3_{env_raw}_onlineH0"
+            else:
+                exp = f"exp3_{env_raw}"
         elif exp == "exp5":
             env_raw = str(args.get("target_env", "PongNoFrameskip-v4")).replace("NoFrameskip-v4", "").lower()
             m_tag = args.get("env_mode")
