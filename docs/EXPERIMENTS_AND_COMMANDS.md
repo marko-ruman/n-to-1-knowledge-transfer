@@ -234,9 +234,11 @@ scp -r ruman@panda.utia.cas.cz:~/N-to-1/reports/gate4  c:\Users\marko\PycharmPro
   - Future direction: non-stationary / multi-agent / social settings (connects naturally to IIIA-CSIC).
 - **Papers A–B (scope & Paper B Q1):** Frame calmly as bounded-scope MDP formulation / early PhD context (note Novotný recommends evaluating core contribution on C–F). Answer Straka's Paper B question honestly on whether proposer stationarity / transition accuracy was directly validated.
 - **Papers C–D (Mixture Ratios — separate repo, CPU-only):** Full agent handoff brief saved in `docs/MIXTURE_RATIO_AGENT_BRIEF.md` (covers non-MR data, `MoE` / `GMAR` / `AR` / `PC` baselines, Taylor-vs-MC accuracy, $|c|, |O|$ scaling, and real-world/UCI benchmarks). **Bring 2018 MSc thesis PDF + 1-slide diff table (`MSc 2018 → ICCAIRO 2019 (D) → IJACSP 2021 (C)`)** per Novotný #3 & Q1!
-- **Paper E (1-to-1 RL-CycleGAN — honesty & prior-art slides; defer GPU reruns unless time remains):**
+- **Paper E (1-to-1 RL-CycleGAN — separate repo & agent brief saved in `docs/ONE_TO_ONE_AGENT_BRIEF.md`):**
+  - Reuses existing `N-to-1` read-only `pong` and `breakout` checkpoints (`q_best.pt`, `world_model.pt`, `replay*.npz`) — zero source pretraining.
+  - Non-rotation unbiased CoordConv+Attention generator across `Pong-FlipContrast`, `Breakout-Clutter`, `Pong-FlipClutter`, and `Pong-Rot90` (5 seeds, identical `λ_Cyc`, unsupervised checkpoint selection, `|M_T|` offset on x-axis), plus `L1`/`L2` (Q2) and expert/mixed `M_S` (Q3) ablations.
   - Literature matrix covering **Gamrian & Goldberg (2019)**, **RL-CycleGAN (Rao 2020)**, **RetinaGAN (Ho 2021)**, **Zhang et al. (2021)**, **PAD (2021)**, **ILA (2022)**, and **SCMA (2025)**.
-  - Direct, non-defensive answers to **Novotný Q2** (L1 vs. L2 norm discrepancy), **Q3** (random target buffer vs. expert source buffer mismatch), **Q4** (`D_Φ` has no proven bound yet — heuristic regularizer), **Q5** (exact target-game selection budget), **`λ_Q = 0`** on Rotated Pong (reduces to dynamics cycle-consistency), and the **`rotation` layer** inductive bias.
+  - Direct, non-defensive answers to **Novotný Q2–Q5**, **Straka #7–#8**, **`λ_Q = 0`** on Rotated Pong, and the old **`rotation` layer** inductive bias.
 
 ### Exact-DP Verification Results Snapshot (20 Seeds, `L = 20`)
 Full report: `runs/tier1_verification/tier1_report.md` | Plots: `runs/tier1_verification/exp5_scalability_N.png`, `runs/tier1_verification/exp6_cross_task_transfer.png`.
