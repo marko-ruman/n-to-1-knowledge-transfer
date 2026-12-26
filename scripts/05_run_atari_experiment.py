@@ -352,6 +352,9 @@ def main() -> None:
     parser.add_argument("--q0-buffer-capacity", type=int, default=200_000)
     parser.add_argument("--q0-train-freq", type=int, default=4)
     parser.add_argument("--q0-lr", type=float, default=1e-4)
+    parser.add_argument("--q0-n-step", type=int, default=3)
+    parser.add_argument("--q0-loss", type=str, default="mse", choices=["mse", "huber"])
+    parser.add_argument("--q0-target-update", type=int, default=250)
     parser.add_argument("--q0-eval-every", type=int, default=0)
     parser.add_argument("--h0-multistep", action="store_true", help="Enable multi-step curriculum + AMP + cosine LR for online H_0 in Exp 3")
     parser.add_argument("--h0-update-every", type=int, default=16)
@@ -517,9 +520,9 @@ def main() -> None:
             q0_agent = DoubleDQNAgent(
                 num_actions=18,
                 lr=args.q0_lr,
-                target_update_freq=250,
-                n_step=3,
-                loss_type="mse",
+                target_update_freq=args.q0_target_update,
+                n_step=args.q0_n_step,
+                loss_type=args.q0_loss,
                 adam_eps=1e-8,
                 device=args.device,
             )
@@ -592,9 +595,9 @@ def main() -> None:
         q0_agent = DoubleDQNAgent(
             num_actions=18,
             lr=args.q0_lr,
-            target_update_freq=250,
-            n_step=3,
-            loss_type="mse",
+            target_update_freq=args.q0_target_update,
+            n_step=args.q0_n_step,
+            loss_type=args.q0_loss,
             adam_eps=1e-8,
             device=args.device,
         )
