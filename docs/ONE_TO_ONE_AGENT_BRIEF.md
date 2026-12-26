@@ -31,7 +31,7 @@ On UTIA shared NFS (`~/N-to-1`), **all source DQNs, replay buffers, and differen
 ### Exact `N-to-1` Observation & Action Conventions (Verify Before Training!)
 - **Observation tensor:** `(4, 84, 84)` grayscale stack (`uint8 [0..255]` in replay, divided by `255.0` → `float32 [0.0, 1.0]` inside models). Check `~/N-to-1/src/n_to_1/envs/atari_wrappers.py` to replicate exact frame-skip, pooling, resize, and grayscale preprocessing!
 - **Action space:** Unified 18-action ALE space (`full_action_space=True`). Confirm action labels remain aligned (`A_T = A_S`) for visual shifts. *(Note: for vertical flip on `Pong-FlipContrast` / `Pong-FlipClutter`, keep the action mapping `A_T = A_S` **unchanged** — moving UP in source maps to the flipped vertical direction in target pixels, which is specifically what allows `F_S(G_T(s_t), a_t) ≈ G_T(s_{t+1})` to distinguish the correct orientation from the inverted one! Verify your exact flip semantics carefully: a vertical pixel flip with `A_T = A_S` requires `G_T` to **un-flip** the image so `F_S`'s vertical motion matches target transitions — check that a 1-step un-flipped target frame has near-zero `L_M` while a non-flipped frame has huge `L_M`!)*
-- **Frozen `Q_S` and `F_S`:** Import/load `NatureDQN` (`~/N-to-1/src/n_to_1/agents/dqn.py`) and `AtariWorldModel` (`~/N-to-1/src/n_to_1/world_models/unet_world_model.py`). Freeze ALL parameters (`p.requires_grad = False`, `.eval()`), **do NOT wrap the forward call in `torch.no_grad()`** so gradients flow cleanly back into `G_T` and `G_S`!
+- **Frozen `Q_S` and `F_S`:** Import/load `NatureQNetwork` (via `DoubleDQNAgent.load_q_network(path, device)` in `~/N-to-1/src/n_to_1/agents/dqn.py`) and `AtariWorldModel` (`~/N-to-1/src/n_to_1/world_models/unet_world_model.py`). Freeze ALL parameters (`p.requires_grad = False`, `.eval()`), **do NOT wrap the forward call in `torch.no_grad()`** so gradients flow cleanly back into `G_T` and `G_S`!
 - **Note on frame stacks in `G_T`:** Translate **either** per-frame (sharing weights across all 4 stacked frames `[B*4, 1, 84, 84]` — cleaner, enforces temporal coherence, 4× more efficient) **or** as a 4-channel stack `[B, 4, 84, 84]`. Per-frame translation is strongly recommended because `G_T(s_t)` and `G_T(s_{t+1})` automatically agree on overlapping frames 1–3!
 
 ### Critical Generator Architecture (NO Hardcoded Rotation or Flip!)
@@ -105,6 +105,7 @@ Report **both**:
 
 ## 5. Phased Execution Plan & UTIA GPU Safety
 
+- **Hard Defense Schedule:** PhD defense is **January 11, 2027** — target **training freeze by January 5, 2027** so Jan 5–11 stays reserved for report/slides/mock defenses.
 - **Gate 0 — Unit Tests & Gradient Sanity Check (~10 min):**
   - Confirm exact frame preprocessing parity with `~/N-to-1`.
   - Test that `backward()` on `L_Q` and `L_M` produces finite, non-zero gradients in `G_T`/`G_S` while all `Q_S` and `F_S` params have `grad is None`.
@@ -114,7 +115,13 @@ Report **both**:
   - Run `CycleGAN`, `Q-only`, `M-only`, `Full` (`zero-shot` + translated-frame visual grids: `target | CycleGAN | Q-only | M-only | Full | true source`).
   - **Inspect the visual grids AND metrics before launching 5 seeds!** Only proceed to Gate 2 once training is stable (no NaNs, no mode collapse, clear diagnostic separation).
 - **Gate 2 — Full 5-Seed Sweeps + Ablations A & B (~1.5–2.5 days on 2–4 UTIA GPUs):**
-  - Check `nvidia-smi` first — **do NOT interfere with any running `N-to-1` jobs on `lachtan`, `kasuar`, or `emu`!** (Note: avoid `aligator` V100 `sm_70` with `~/N-to-1/.venv`'s `cu132` torch.)
+  - Check `nvidia-smi` first — **do NOT interfere with any running `N-to-1` jobs!**
+  - **UTIA GPU & NFS Rules:**
+    - `lachtan`: 2× RTX A5000 24 GB (`sm_86`, native `bf16`)
+    - `kasuar`: 2× RTX 2080 Ti 11 GB (`sm_75`, `fp16 + GradScaler`)
+    - `emu`: 1× RTX 2080 Ti 11 GB (`sm_75`, `fp16 + GradScaler`)
+    - `aligator`: 1× Tesla V100 16 GB (`sm_70`) — **UNUSABLE with `~/N-to-1/.venv`** (`torch==2.16.0+cu132` supports `sm_75`+ only; `cudaErrorNoKernelImageForDevice`).
+    - **NEVER modify `~/N-to-1/.venv`** (shared NFS) — reuse it read-only or create a separate `.venv` inside the 1-to-1 repo.
   - Auto-select `bf16` on Ampere+ (`cc >= 8`, `lachtan`) and `fp16 + GradScaler` on Turing (`cc = 7.5`, `kasuar`/`emu`).
   - Write all `.sh` scripts with pure **Unix `LF`** line endings (`CR=0`), resumable per-seed JSON outputs.
 
