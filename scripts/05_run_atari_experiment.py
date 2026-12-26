@@ -116,13 +116,23 @@ def run_atari_eval_episodes(
     q0_eval_difficulty: int | None = None,
     h0_update_every: int = 16,
     h0_multistep: bool = False,
+    q0_explore_ep_start: float = 0.0,
+    q0_explore_ep_end: float = 0.0,
+    q0_explore_ep_decay_steps: int = 1,
+    q0_action_eps_start: float = -1.0,
+    q0_action_eps_end: float = 0.02,
+    q0_action_eps_decay_steps: int = 1,
 ) -> dict:
     recent: list[Transition] = []
     raw_returns = []
     clip_returns = []
     oracle_accs = []
     q0_fracs = []
+    exploit_raw_returns: list[float] = []
+    exploit_q0_fracs: list[float] = []
+    explore_ep_flags: list[bool] = []
     q0_eval_history: list[dict[str, float]] = []
+    use_explore_ep = q0_index is not None and (q0_explore_ep_start > 0.0 or q0_explore_ep_end > 0.0)
     total_steps = 0
     next_q0_eval = int(q0_eval_every) if q0_eval_every > 0 else 0
     h0_every = max(1, int(h0_update_every)) if h0_multistep else 8
@@ -153,13 +163,24 @@ def run_atari_eval_episodes(
         ep_start = True
         oracle_idx = oracle_fn(ep, info)
 
+        if use_explore_ep:
+            efrac = min(1.0, float(total_steps) / float(max(q0_explore_ep_decay_steps, 1)))
+            cur_explore_prob = float(q0_explore_ep_start) + efrac * (
+                float(q0_explore_ep_end) - float(q0_explore_ep_start)
+            )
+            is_explore_ep = bool(rng.random() < cur_explore_prob)
+        else:
+            is_explore_ep = False
+
         sel_counts: dict[str, int] = {c.name: 0 for c in candidates}
         diag_accum: dict[str, dict[str, list[float]]] = {
             c.name: defaultdict(list) for c in candidates
         }
 
         while not done:
-            if len(recent) >= selector.config.batch_M:
+            if is_explore_ep:
+                chosen_idx = int(q0_index)
+            elif len(recent) >= selector.config.batch_M:
                 res = selector.select(candidates, recent, oracle_index=oracle_idx)
                 chosen_idx = res.selected_index
                 for d in res.diagnostics:
@@ -175,7 +196,12 @@ def run_atari_eval_episodes(
                 q0_hits += 1
 
             q_net = candidates[chosen_idx].q_fn
-            if eps_end is not None:
+            if q0_index is not None and chosen_idx == q0_index and q0_action_eps_start >= 0.0:
+                qfrac = min(1.0, float(total_steps) / float(max(q0_action_eps_decay_steps, 1)))
+                cur_eps = float(q0_action_eps_start) + qfrac * (
+                    float(q0_action_eps_end) - float(q0_action_eps_start)
+                )
+            elif eps_end is not None:
                 frac = min(1.0, float(total_steps) / float(max(eps_decay_steps, 1)))
                 cur_eps = float(epsilon) + frac * (float(eps_end) - float(epsilon))
             else:
@@ -283,6 +309,10 @@ def run_atari_eval_episodes(
         clip_returns.append(ep_clip)
         oracle_accs.append(acc)
         q0_fracs.append(q0_f)
+        explore_ep_flags.append(is_explore_ep)
+        if not is_explore_ep:
+            exploit_raw_returns.append(ep_raw)
+            exploit_q0_fracs.append(q0_f)
 
         cand_means: dict[str, dict[str, float]] = {}
         for cname, buckets in diag_accum.items():
@@ -297,6 +327,7 @@ def run_atari_eval_episodes(
                     "clip_return": ep_clip,
                     "oracle_acc": acc,
                     "q0_frac": q0_f,
+                    "explore_ep": is_explore_ep,
                     "steps": ep_steps,
                     "active_task_idx": int(info.get("active_task_idx", oracle_idx)),
                     "selection_counts": sel_counts,
@@ -304,13 +335,18 @@ def run_atari_eval_episodes(
                 }
             )
 
-    return {
+    out_dict: dict = {
         "raw_returns": raw_returns,
         "clip_returns": clip_returns,
         "oracle_accs": oracle_accs,
         "q0_fracs": q0_fracs,
         "q0_eval_history": q0_eval_history,
     }
+    if q0_explore_ep_start > 0.0 or q0_explore_ep_end > 0.0:
+        out_dict["explore_ep_flags"] = explore_ep_flags
+        out_dict["exploit_raw_returns"] = exploit_raw_returns
+        out_dict["exploit_q0_fracs"] = exploit_q0_fracs
+    return out_dict
 
 
 def main() -> None:
@@ -349,6 +385,12 @@ def main() -> None:
     parser.add_argument("--exp3-eps-start", type=float, default=0.05)
     parser.add_argument("--exp3-eps-end", type=float, default=0.05)
     parser.add_argument("--exp3-eps-decay-steps", type=int, default=1)
+    parser.add_argument("--q0-explore-ep-start", type=float, default=0.0)
+    parser.add_argument("--q0-explore-ep-end", type=float, default=0.0)
+    parser.add_argument("--q0-explore-ep-decay-steps", type=int, default=1)
+    parser.add_argument("--q0-action-eps-start", type=float, default=-1.0)
+    parser.add_argument("--q0-action-eps-end", type=float, default=0.02)
+    parser.add_argument("--q0-action-eps-decay-steps", type=int, default=1)
     parser.add_argument("--q0-buffer-capacity", type=int, default=200_000)
     parser.add_argument("--q0-train-freq", type=int, default=4)
     parser.add_argument("--q0-lr", type=float, default=1e-4)
@@ -567,6 +609,12 @@ def main() -> None:
                 q0_eval_difficulty=args.env_difficulty,
                 h0_update_every=args.h0_update_every,
                 h0_multistep=args.h0_multistep,
+                q0_explore_ep_start=args.q0_explore_ep_start,
+                q0_explore_ep_end=args.q0_explore_ep_end,
+                q0_explore_ep_decay_steps=args.q0_explore_ep_decay_steps,
+                q0_action_eps_start=args.q0_action_eps_start,
+                q0_action_eps_end=args.q0_action_eps_end,
+                q0_action_eps_decay_steps=args.q0_action_eps_decay_steps,
             )
         else:
             res = run_atari_eval_episodes(

@@ -176,6 +176,8 @@ def _analyze_experiments(runs_dir: Path, out_dir: Path) -> tuple[list[dict[str, 
                     exp = f"exp3_{env_raw}_onlineH0"
             else:
                 exp = f"exp3_{env_raw}"
+            if float(args.get("q0_explore_ep_start", 0.0)) > 0.0 or float(args.get("q0_explore_ep_end", 0.0)) > 0.0:
+                exp = f"{exp}_explore"
         elif exp == "exp5":
             env_raw = str(args.get("target_env", "PongNoFrameskip-v4")).replace("NoFrameskip-v4", "").lower()
             m_tag = args.get("env_mode")
@@ -183,6 +185,8 @@ def _analyze_experiments(runs_dir: Path, out_dir: Path) -> tuple[list[dict[str, 
             md = f"_m{0 if m_tag is None else m_tag}_d{0 if d_tag is None else d_tag}"
             scr = "_scratch" if args.get("exp5_with_scratch", False) else ""
             exp = f"exp5_{env_raw}{md}{scr}"
+            if float(args.get("q0_explore_ep_start", 0.0)) > 0.0 or float(args.get("q0_explore_ep_end", 0.0)) > 0.0:
+                exp = f"{exp}_explore"
 
         if sel.lower() == "sliding_bandit":
             bw = int(args.get("bandit_window", 50))

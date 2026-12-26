@@ -129,6 +129,7 @@ nvidia-smi   # pick free GPU IDs, e.g. GPUS="0" or GPUS="0 1"
 | **Gate 5 (Defense Probe)** | `scripts/07_probe_ale_difficulties.py` | ~30s zero-shot probe across ALE modes/difficulties (`Pong d=2,3`, `Breakout d=1`, `SI m=1,d=1`) | `python scripts/07_probe_ale_difficulties.py --episodes 5 --out-dir reports/gate5_defense` |
 | **Gate 5 (Defense Extras)** | `scripts/utia_stage5_defense_extras.sh` | `probe`, `bpr`, `two_stage` (`O(N+K·L)`), `jsrl`, `exp5` (no $Q^*$ in library), optional `seeds5` (seeds 3 & 4) | `GPUS="0 1" STAGES="probe bpr two_stage jsrl exp5" bash scripts/utia_stage5_defense_extras.sh` |
 | **Gate 5 (Clean Exp 3 Overtake)** | `scripts/utia_stage5_exp3_clean_overtake.sh` | Non-colliding Pong `800k` Fig. 5 overtake: `sharedH` (`lcb`/`ve`), `jsrl`, `onlineH0_eps250k` (fixes early `eps` starvation), optional `RUN_BREAKOUT=1` | `GPUS="0 1" bash scripts/utia_stage5_exp3_clean_overtake.sh` |
+| **Gate 5 (Explore Exp 3/Exp 5 Overtake)** | `scripts/utia_stage5_exp3_explore_overtake.sh` | Non-JSRL, non-CQL handover using decaying episodic `Q_Scratch` exploration (`p_exp: 0.45→0.0`) + separate `ε_q0` while keeping `value_aware_lcb` untouched on all exploit episodes (Pong `800k` + Breakout `d=1` `500k`) | `GPUS="0" SEEDS="0" bash scripts/utia_stage5_exp3_explore_overtake.sh` |
 
 > **Gate 4 multi-server split:** Run `STAGES="exp2a exp2a_hard exp2b"` on `lachtan` and `STAGES="exp3 exp4"` on `kasuar` (set `USE_WM_V2=1` once v2 models win on GIF/`rew_mae`, and override `WM_SG=runs/atari_wms/star_gunner_v2_a5000/world_model.pt` if kept in that dir).
 
