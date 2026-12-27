@@ -536,7 +536,7 @@ def _make_figures(atari: dict[str, Any], wm_curves: dict[str, list[float]]) -> N
     _bar_with_ci(
         ax2,
         atari["exp2a_hard"],
-        ["two_stage_lcb", "value_aware_lcb", "model_only", "value_error", "bpr", "sliding_bandit_W500"],
+        ["two_stage_lcb", "value_aware_lcb", "model_only", "value_error", "bpr", "sliding_bandit_W500", "naive_td"],
         "acc_iqm",
         "Optimal Selection Accuracy (IQM)",
         "Exp 2A-Hard: Opt+Partial (6 cands, 3x fewer rollouts)",
@@ -545,7 +545,7 @@ def _make_figures(atari: dict[str, Any], wm_curves: dict[str, list[float]]) -> N
     _bar_with_ci(
         ax3,
         atari["exp2b"],
-        ["value_aware_lcb", "model_only", "value_error", "sliding_bandit_W500", "bpr", "sliding_bandit"],
+        ["value_aware_lcb", "model_only", "value_error", "sliding_bandit_W500", "bpr", "sliding_bandit", "naive_td"],
         "acc_iqm",
         "Optimal Selection Accuracy (IQM)",
         "Exp 2B: Pong UP <-> DOWN Action Swap",
